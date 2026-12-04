@@ -4,6 +4,7 @@
 import argparse
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,13 +29,29 @@ def desktop(path, launcher, *, background):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--uninstall", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--uninstall", action="store_true")
+    mode.add_argument("--prepare-model", action="store_true")
+    parser.add_argument("--configure-defaults", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     code = DATA / "app"
     launcher = Path.home() / ".local/bin/howtofastqa"
     autostart = xdg_path("XDG_CONFIG_HOME", ".config") / "autostart/howtofastqa.desktop"
-    menu = DATA.parent / "applications/howtofastqa.desktop"
+    menu = DATA.parent / "applications/io.github.howtofastqa.HowToFastQA.desktop"
+    if args.prepare_model:
+        environment = DATA / "whisper-env"
+        python = environment / "bin/python"
+        if not python.is_file():
+            subprocess.run([sys.executable, "-m", "venv", str(environment)], check=True)
+        subprocess.run([
+            str(python), "-m", "pip", "install", "-r", str(root / "requirements-transcription.txt"),
+        ], check=True)
+        subprocess.run([
+            str(python), str(root / "howtofastqa/transcription.py"), "--prepare",
+        ], check=True)
+        print("Modelo base pronto para transcrição offline.")
+        return
     if args.uninstall:
         import gi
 
@@ -59,6 +76,19 @@ def main():
     launcher.chmod(0o755)
     desktop(menu, launcher, background=False)
     desktop(autostart, launcher, background=True)
+    if args.configure_defaults:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        sys.path.insert(0, str(code))
+        import shortcuts
+
+        for action, default in (("toggle", "<Control><Alt><Shift>a"), ("capture", "<Control><Alt><Shift>p")):
+            if not shortcuts.current(action):
+                try:
+                    shortcuts.save(action, shortcuts.canonical(default))
+                except ValueError as error:
+                    print(f"{shortcuts.ACTIONS[action]}: {error} Configure na janela de preferências.")
     print(f"HowToFastQA instalado. Abra pelo menu de aplicativos ou por {launcher}.")
 
 

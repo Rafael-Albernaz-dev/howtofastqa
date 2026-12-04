@@ -4,7 +4,7 @@ Utilitário para narrar uma homologação e registrar evidências no GNOME. O pa
 
 ## Ambiente
 
-Ubuntu com GNOME em X11, extensão Ubuntu AppIndicators, GTK 3 e Ayatana para Python, PipeWire, Flameshot e XRandR. No Ubuntu, os pacotes de interface são `python3-gi`, `gir1.2-gtk-3.0` e `gir1.2-ayatanaappindicator3-0.1`.
+Ubuntu com GNOME em X11, extensão Ubuntu AppIndicators, GTK 3 e Ayatana para Python, PipeWire, Flameshot e XRandR. No Ubuntu, os pacotes de interface são `python3-gi`, `gir1.2-gtk-3.0` e `gir1.2-ayatanaappindicator3-0.1`. A preparação do modelo usa também `python3-venv`.
 
 ## Instalação e uso
 
@@ -22,3 +22,17 @@ Para remover o app, feche o indicador e execute `/usr/bin/python3 install.py --u
 - [Arquitetura](docs/architecture.md)
 - [Slices](docs/slices.md)
 - [Roteiro de validação](docs/qa.md)
+
+## Transcrição e relatório
+
+Prepare o modelo uma vez antes da primeira sessão. Isso instala o motor em um ambiente Python isolado e baixa o Whisper base multilíngue.
+
+```bash
+/usr/bin/python3 install.py --prepare-model
+```
+
+Se preferir entrar com os atalhos iniciais, instale com `/usr/bin/python3 install.py --configure-defaults`. O app propõe **Ctrl+Alt+Shift+A** para áudio e **Ctrl+Alt+Shift+P** para print. Atalhos previamente definidos pelo HowToFastQA são preservados.
+
+Ao fechar um bloco, escolha **Transcrever bloco pendente** durante a pausa. O primeiro bloco pendente é processado com Whisper local em português. O processamento usa CPU em baixa prioridade e pode ser interrompido ao iniciar outra gravação.
+
+**Abrir Markdown** gera `evidencias.md` com linhas do tempo e links relativos. Para editar, salve o texto final em outro arquivo na mesma pasta. Opcionalmente, forneça o Markdown e os PNGs escolhidos a um agente para redigir o relatório. A transcrição roda offline após a preparação e o app não envia os arquivos de QA.

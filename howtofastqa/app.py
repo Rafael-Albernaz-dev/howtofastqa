@@ -1,7 +1,6 @@
 """HowToFastQA's GNOME indicator and capture controller."""
 
 import argparse
-import json
 import os
 import signal
 import sys
@@ -15,6 +14,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk
 
+import report
 import shortcuts
 from session import CONFIG, DATA, Session, atomic_write, monitors, read_json, write_json
 
@@ -41,6 +41,8 @@ class App(Gtk.Application):
         self.session = None
         self.recorder = None
         self.capture_job = None
+        self.transcription_job = None
+        self.resume_after_transcription = False
         self.block = None
         self.started = None
         self.stopping = False
@@ -77,6 +79,8 @@ class App(Gtk.Application):
             ("Configurar", self.show_window),
             ("Iniciar ou parar áudio", self.toggle),
             ("Salvar print", self.capture),
+            ("Transcrever bloco pendente", self.transcribe),
+            ("Abrir Markdown", self.open_report),
             ("Abrir pasta da sessão", self.open_session),
             ("Sair", self.request_exit),
         )
@@ -92,7 +96,7 @@ class App(Gtk.Application):
     def do_command_line(self, command):
         parser = argparse.ArgumentParser(prog="howtofastqa", add_help=False)
         group = parser.add_mutually_exclusive_group()
-        for name in ("background", "toggle", "capture", "quit"):
+        for name in ("background", "toggle", "capture", "transcribe", "quit"):
             group.add_argument(f"--{name}", action="store_true")
         try:
             args = parser.parse_args(command.get_arguments()[1:])
@@ -105,6 +109,8 @@ class App(Gtk.Application):
             action = self.toggle
         if args.capture:
             action = self.capture
+        if args.transcribe:
+            action = self.transcribe
         if args.quit:
             action = self.request_exit
         return int(not self.perform(action))
@@ -128,20 +134,92 @@ class App(Gtk.Application):
             print(message, file=sys.stderr, flush=True)
 
     def request_exit(self):
-        if self.recorder or self.capture_job:
-            self.feedback("Encerre o bloco e aguarde o print antes de sair.", error=True)
+        if self.recorder or self.capture_job or self.transcription_job:
+            self.feedback("Encerre a coleta ou aguarde o processamento antes de sair.", error=True)
             return GLib.SOURCE_REMOVE
         self.quit()
         return GLib.SOURCE_REMOVE
 
     def new_session(self):
-        if self.recorder or self.capture_job:
+        if self.recorder or self.capture_job or self.transcription_job:
             raise ValueError("Encerre a coleta atual antes de abrir uma nova sessão.")
         title = self.title_entry.get_text().strip()
         if not title:
             raise ValueError("Informe o nome da sessão.")
         self.session = Session.create(title)
         self.set_status(f"Sessão · {self.session.title}")
+
+    def reopen_session(self):
+        if self.recorder or self.capture_job or self.transcription_job:
+            raise ValueError("Encerre a atividade atual antes de trocar de sessão.")
+        root = DATA / "sessions"
+        if not root.is_dir():
+            raise ValueError("Nenhuma sessão salva.")
+        dialog = Gtk.FileChooserDialog(
+            title="Abrir sessão", transient_for=self.window, action=Gtk.FileChooserAction.SELECT_FOLDER
+        )
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Abrir", Gtk.ResponseType.ACCEPT)
+        dialog.set_current_folder(str(root))
+        result = dialog.run()
+        selected = dialog.get_filename()
+        dialog.destroy()
+        if result == Gtk.ResponseType.ACCEPT and selected:
+            folder = Path(selected).resolve()
+            if folder.parent != root.resolve() or not (folder / "sessao.json").is_file():
+                raise ValueError("Selecione uma pasta de sessão do HowToFastQA.")
+            self.session = Session.load(folder)
+            self.set_status(f"Sessão · {self.session.title}")
+
+    def open_report(self):
+        if not self.session:
+            raise ValueError("Nenhuma sessão selecionada.")
+        if self.recorder or self.capture_job:
+            raise ValueError("Encerre a coleta antes de exportar o Markdown.")
+        path = report.export(self.session)
+        Gio.AppInfo.launch_default_for_uri(path.as_uri(), None)
+
+    def transcribe(self):
+        if not self.session:
+            raise ValueError("Nenhuma sessão selecionada.")
+        if self.recorder or self.capture_job or self.transcription_job:
+            raise ValueError("Encerre a coleta ou aguarde o processamento atual.")
+        block = next(
+            (item for item in self.session.blocks
+             if item["status"] == "ready" and not report.transcript_path(self.session, item).exists()),
+            None,
+        )
+        if block is None:
+            raise ValueError("Nenhum bloco fechado aguardando transcrição.")
+        python = DATA / "whisper-env/bin/python"
+        if not python.is_file() or not (DATA / "whisper-model/model.bin").is_file():
+            raise ValueError("Modelo indisponível. Execute install.py --prepare-model.")
+        script = Path(__file__).with_name("transcription.py")
+        output = report.transcript_path(self.session, block)
+        self.transcription_job = spawn(
+            "nice", "-n", "10", python, script, self.session.root / block["file"], output
+        )
+        self.transcription_job.communicate_utf8_async(None, None, self.transcription_finished, output)
+        self.set_status(f"Transcrevendo bloco {block['id']:03d}…")
+
+    def transcription_finished(self, process, result, output):
+        self.transcription_job = None
+        if self.resume_after_transcription:
+            self.resume_after_transcription = False
+            self.set_status("Transcrição interrompida para gravar")
+            self.perform(self.toggle)
+            return
+
+        def finish():
+            _, _, error = process.communicate_utf8_finish(result)
+            if not process.get_successful() or not output.is_file():
+                raise ValueError(error.strip().splitlines()[-1] if error.strip() else "Falha na transcrição.")
+            report.export(self.session)
+
+        if self.perform(finish):
+            self.set_status("Transcrição salva")
+        else:
+            self.set_status("Falha na transcrição")
 
     def open_session(self):
         if not self.session:
@@ -166,7 +244,10 @@ class App(Gtk.Application):
         self.title_entry = Gtk.Entry(placeholder_text="Nome da sessão")
         box.pack_start(self.title_entry, False, False, 0)
         self.add_button(box, "Nova sessão", self.new_session)
+        self.add_button(box, "Reabrir sessão", self.reopen_session)
         self.add_button(box, "Iniciar ou parar áudio", self.toggle)
+        self.add_button(box, "Transcrever bloco pendente", self.transcribe)
+        self.add_button(box, "Abrir Markdown", self.open_report)
         self.add_button(box, "Abrir pasta da sessão", self.open_session)
         self.build_preferences(box)
 
@@ -256,6 +337,11 @@ class App(Gtk.Application):
             self.feedback("Atalho atualizado.")
 
     def toggle(self):
+        if self.transcription_job:
+            if not self.resume_after_transcription:
+                self.resume_after_transcription = True
+                self.transcription_job.force_exit()
+            return
         if self.recorder:
             if not self.stopping:
                 self.stopping = True
@@ -367,7 +453,7 @@ class App(Gtk.Application):
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
-        print("howtofastqa [--background | --toggle | --capture | --quit]")
+        print("howtofastqa [--background | --toggle | --capture | --transcribe | --quit]")
         raise SystemExit(0)
     os.umask(0o077)
     raise SystemExit(App().run(sys.argv))

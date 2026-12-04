@@ -73,9 +73,10 @@ class Session:
     @classmethod
     def load(cls, root):
         session = cls(root, read_json(root / "sessao.json")["title"])
-        for number, line in enumerate((root / "eventos.jsonl").read_text().splitlines(), 1) if (
-            root / "eventos.jsonl"
-        ).exists() else ():
+        log = root / "eventos.jsonl"
+        if not log.is_file():
+            return session
+        for number, line in enumerate(log.read_text(encoding="utf-8").splitlines(), 1):
             try:
                 session._apply(json.loads(line))
             except json.JSONDecodeError:

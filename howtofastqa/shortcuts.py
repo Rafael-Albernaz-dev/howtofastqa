@@ -43,7 +43,7 @@ def save(action, binding):
             if schema is None:
                 continue
             group = Gio.Settings.new(schema_name)
-            for key in group.list_keys():
+            for key in schema.list_keys():
                 value = group.get_value(key)
                 if value.get_type_string() == "as" and key != "custom-keybindings":
                     if any(canonical(item) == binding for item in value.unpack()):
