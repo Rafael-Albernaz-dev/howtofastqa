@@ -8,6 +8,6 @@
 
 ## 2. Transcrição e relatório
 
-- Whisper local em processo separado, preparado antes da homologação e acionado nas pausas.
+- Qwen3-ASR local em processo separado, com duas threads de CPU e acionado nas pausas.
 - Exportação Markdown com trechos falados, links relativos e contexto da evidência.
 - Instalação local, teste ponta a ponta, medição de desempenho e publicação.

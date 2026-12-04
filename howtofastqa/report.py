@@ -34,15 +34,20 @@ def export(session):
         ))
         if block["status"] != "ready":
             lines.extend(("Gravação incompleta.", ""))
+        error = block.get("transcription_error")
+        if error:
+            lines.extend((f"Falha na última tentativa de transcrição. {plain(error)}", ""))
         if transcript.exists():
             segments = read_json(transcript)
             if not segments:
                 lines.extend(("Nenhuma fala reconhecida.", ""))
+            elif not error:
+                lines.extend(("Transcrição concluída.", ""))
             timeline.extend(
                 (part["start"], f"**Fala** {plain(part['text'])}")
                 for part in segments
             )
-        else:
+        elif block["status"] == "ready" and not error:
             lines.extend(("Transcrição pendente.", ""))
         for evidence in session.prints:
             if evidence["id"] == block["id"]:

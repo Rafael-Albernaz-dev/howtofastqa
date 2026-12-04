@@ -12,12 +12,12 @@ flowchart LR
   PW --> Files["Sessão local"]
   Shot --> Files
   App --> Files
-  Files --> Whisper["Whisper local nas pausas"]
-  Whisper --> Report["Markdown com evidências"]
+  Files --> Qwen["Qwen3-ASR local nas pausas"]
+  Qwen --> Report["Markdown com evidências"]
 ```
 
 Cada sessão tem `sessao.json`, `eventos.jsonl`, `audio/` e `evidencias/`. Os eventos incluem início e fim de bloco e confirmação de captura. Blocos interrompidos ficam incompletos. A escrita de cada PNG e dos arquivos derivados usa um arquivo temporário no mesmo diretório. O registro só vincula o PNG depois que ele foi publicado.
 
-A transcrição local usa Faster Whisper `base` multilíngue em CPU INT8 e exportação de Markdown. Ao pausar, o controle fecha o WAV, aguarda o print em andamento e transcreve os blocos pendentes em um processo de baixa prioridade. Cada resultado atualiza o Markdown. Uma nova gravação interrompe esse processo e mantém os WAVs pendentes para a próxima pausa. O relatório final pode ser redigido a partir do Markdown por uma pessoa ou um agente. As evidências, o áudio e os dados da sessão ficam fora da árvore Git.
+A transcrição usa o Qwen3-ASR 0.6B com detecção de idioma. Ao pausar, o controle fecha o WAV, aguarda o print em andamento e transcreve os blocos pendentes em outro processo. O speech.cpp executa o reconhecimento em CPU e usa o Silero VAD para detectar a posição dos trechos no WAV original. Após o reconhecimento, o glossário opcional normaliza grafias que correspondem a trechos do texto. Cada resultado atualiza o Markdown. Uma nova gravação interrompe o processo e mantém os WAVs pendentes para a próxima pausa. Os arquivos da sessão e os modelos ficam fora da árvore Git.
 
-Referências oficiais [GNOME Settings Daemon](https://github.com/GNOME/gnome-settings-daemon), [Flameshot](https://github.com/flameshot-org/flameshot), [Faster Whisper](https://github.com/SYSTRAN/faster-whisper) e [XDG Autostart](https://specifications.freedesktop.org/autostart/latest/).
+Referências [GNOME Settings Daemon](https://github.com/GNOME/gnome-settings-daemon), [Flameshot](https://github.com/flameshot-org/flameshot), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR), [speech.cpp](https://github.com/nyosegawa/speech.cpp) e [XDG Autostart](https://specifications.freedesktop.org/autostart/latest/).

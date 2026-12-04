@@ -17,6 +17,7 @@ from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
 
 import report
 import shortcuts
+from glossary import parse_glossary
 from session import CONFIG, DATA, Session, atomic_write, monitors, read_json, write_json
 
 APP_ID = "io.github.howtofastqa.HowToFastQA"
@@ -103,6 +104,7 @@ class App(Gtk.Application):
             ("Iniciar ou parar áudio", self.toggle),
             ("Salvar print", self.capture),
             ("Tentar transcrição pendente", self.transcribe),
+            ("Retranscrever bloco", self.retranscribe),
             ("Abrir Markdown", self.open_report),
             ("Abrir pasta da sessão", self.open_session),
             ("Sair", self.request_exit),
@@ -152,10 +154,10 @@ class App(Gtk.Application):
             self.play_button.set_sensitive(not (self.recorder or self.capture_job or self.resume_after_transcription))
             self.pause_button.set_sensitive(bool(self.recorder and not self.stopping))
 
-    def feedback(self, message, error=False):
+    def feedback(self, message, error=False, notify=False):
         if self.window and self.window.get_visible():
             self.feedback_label.set_text(message)
-        elif error:
+        elif error or notify:
             notification = Gio.Notification.new("HowToFastQA")
             notification.set_body(message)
             self.send_notification("feedback", notification)
@@ -216,7 +218,7 @@ class App(Gtk.Application):
 
     def pending_block(self):
         return next(
-            (item for item in self.session.blocks
+            (item for item in reversed(self.session.blocks)
              if item["status"] == "ready" and not report.transcript_path(self.session, item).exists()),
             None,
         )
@@ -230,27 +232,68 @@ class App(Gtk.Application):
             self.transcribe_on_pause = False
             self.set_status("Transcrição pendente · tente novamente")
 
-    def transcribe(self):
+    def check_transcription_session(self):
         if not self.session:
             raise ValueError("Nenhuma sessão selecionada.")
         if self.recorder or self.capture_job or self.transcription_job:
             raise ValueError("Encerre a coleta ou aguarde o processamento atual.")
+
+    def transcribe(self):
+        self.check_transcription_session()
         block = self.pending_block()
         if block is None:
             raise ValueError("Nenhum bloco fechado aguardando transcrição.")
-        report.export(self.session)
-        python = DATA / "whisper-env/bin/python"
-        if not python.is_file() or not (DATA / "whisper-model/model.bin").is_file():
-            raise ValueError("Modelo indisponível. Execute install.py --prepare-model.")
-        script = Path(__file__).with_name("transcription.py")
-        output = report.transcript_path(self.session, block)
-        self.transcription_job = spawn(
-            "nice", "-n", "10", python, script, self.session.root / block["file"], output
-        )
-        self.transcription_job.communicate_utf8_async(None, None, self.transcription_finished, output)
-        self.set_status(f"Transcrevendo bloco {block['id']:03d}…")
+        self.start_transcription(block)
 
-    def transcription_finished(self, process, result, output):
+    def retranscribe(self):
+        self.check_transcription_session()
+        session = self.session
+        blocks = [block for block in reversed(session.blocks) if block["status"] == "ready"]
+        if not blocks:
+            raise ValueError("Nenhum bloco fechado para retranscrever.")
+        dialog = Gtk.Dialog(title="Retranscrever bloco", transient_for=self.window, modal=True)
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Retranscrever", Gtk.ResponseType.ACCEPT)
+        choices = Gtk.ComboBoxText()
+        for block in blocks:
+            duration = report.timecode(block["duration"])
+            choices.append_text(f"Bloco {block['id']:03d} · {duration}")
+        choices.set_active(0)
+        dialog.get_content_area().pack_start(choices, False, False, 12)
+        dialog.show_all()
+        result = dialog.run()
+        selected = choices.get_active()
+        dialog.destroy()
+        if result == Gtk.ResponseType.ACCEPT and selected >= 0:
+            self.check_transcription_session()
+            if self.session is not session:
+                raise ValueError("A sessão mudou. Selecione o bloco novamente.")
+            self.start_transcription(blocks[selected])
+
+    def start_transcription(self, block):
+        try:
+            script = Path(__file__).with_name("transcription.py")
+            output = report.transcript_path(self.session, block)
+            self.transcription_job = spawn(
+                "nice", "-n", "10", sys.executable, script, self.session.root / block["file"], output
+            )
+        except (OSError, ValueError, GLib.Error) as error:
+            self.transcription_failed(block, str(error))
+            return
+        self.transcription_job.communicate_utf8_async(
+            None, None, self.transcription_finished, (block, output)
+        )
+        self.set_status(f"Qwen local · transcrevendo bloco {block['id']:03d}…")
+        self.feedback(f"Processando o bloco {block['id']:03d} neste computador.")
+
+    def transcription_failed(self, block, message):
+        self.transcribe_on_pause = False
+        self.set_status(f"Bloco {block['id']:03d} · falha na transcrição")
+        self.feedback(message, error=True)
+        self.perform(lambda: self.session.note("transcription_result", id=block["id"], error=message))
+        self.perform(lambda: report.export(self.session))
+
+    def transcription_finished(self, process, result, job):
         self.transcription_job = None
         if self.resume_after_transcription:
             self.resume_after_transcription = False
@@ -258,22 +301,26 @@ class App(Gtk.Application):
             self.perform(self.start_recording)
             return
 
-        def finish():
+        block, output = job
+        try:
             _, _, error = process.communicate_utf8_finish(result)
             if not process.get_successful() or not output.is_file():
                 raise ValueError(error.strip().splitlines()[-1] if error.strip() else "Falha na transcrição.")
-            has_speech = bool(read_json(output))
-            report.export(self.session)
-            self.set_status(
-                "Transcrição salva · Markdown atualizado"
-                if has_speech else "Nenhuma fala reconhecida · confira o WAV e o microfone"
-            )
-
-        if self.perform(finish):
-            self.process_paused_blocks()
-        else:
+        except (OSError, ValueError, GLib.Error) as error:
+            self.transcription_failed(block, str(error))
+            return
+        if not self.perform(lambda: self.finish_report(block)):
             self.transcribe_on_pause = False
-            self.set_status("Falha na transcrição · tente novamente")
+            self.set_status("Transcrição salva · falha ao atualizar o Markdown")
+            return
+        self.set_status(f"Bloco {block['id']:03d} · Markdown atualizado")
+        self.feedback(f"Bloco {block['id']:03d} transcrito. O Markdown foi atualizado.", notify=True)
+        self.process_paused_blocks()
+
+    def finish_report(self, block):
+        if block.get("transcription_error"):
+            self.session.note("transcription_result", id=block["id"])
+        report.export(self.session)
 
     def open_session(self):
         if not self.session:
@@ -305,8 +352,10 @@ class App(Gtk.Application):
         self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
         box.pack_start(controls, False, False, 0)
         self.add_button(box, "Tentar transcrição pendente", self.transcribe)
+        self.add_button(box, "Retranscrever bloco", self.retranscribe)
         self.add_button(box, "Abrir Markdown", self.open_report)
         self.add_button(box, "Abrir pasta da sessão", self.open_session)
+        self.add_button(box, "Glossário da transcrição", self.edit_vocabulary)
         self.build_preferences(box)
 
         self.feedback_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
@@ -321,6 +370,65 @@ class App(Gtk.Application):
         button.connect("clicked", lambda _: self.perform(action))
         box.pack_start(button, False, False, 0)
         return button
+
+    def edit_vocabulary(self):
+        dialog = Gtk.Dialog(title="Glossário da transcrição", transient_for=self.window, modal=True)
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Salvar", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_size(440, -1)
+        fields = dialog.get_content_area()
+        fields.set_border_width(12)
+        fields.set_spacing(8)
+        fields.pack_start(Gtk.Label(
+            label="Separe os termos por ponto e vírgula (;) ou coloque um por linha.",
+            wrap=True, xalign=0,
+        ), False, False, 0)
+        editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        buffer = editor.get_buffer()
+        buffer.set_text("; ".join(self.config.get("transcription_vocabulary", [])))
+        scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, min_content_height=105)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(editor)
+        fields.pack_start(scroll, True, True, 0)
+        status = Gtk.Label(
+            label="Exemplo: PPPoE; VLAN; Device Settings", xalign=0, wrap=True,
+        )
+
+        def import_file():
+            chooser = Gtk.FileChooserDialog(
+                title="Importar glossário Markdown", transient_for=dialog, action=Gtk.FileChooserAction.OPEN
+            )
+            chooser.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+            chooser.add_button("Importar", Gtk.ResponseType.ACCEPT)
+            markdown = Gtk.FileFilter()
+            markdown.set_name("Markdown (*.md)")
+            markdown.add_pattern("*.[mM][dD]")
+            chooser.add_filter(markdown)
+            confirmed = chooser.run() == Gtk.ResponseType.ACCEPT
+            filename = chooser.get_filename()
+            chooser.destroy()
+            if not (confirmed and filename):
+                return
+            path = Path(filename)
+            try:
+                terms = parse_glossary(path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError):
+                status.set_text("Não foi possível ler o arquivo .md. Confira se ele está em UTF-8.")
+                return
+            if not terms:
+                status.set_text("O arquivo não contém termos. Mantenha um termo por linha ou use ponto e vírgula.")
+                return
+            buffer.set_text("; ".join(terms))
+            status.set_text(f"{path.name} · {len(terms)} termos importados. Clique em Salvar para aplicar.")
+
+        self.add_button(fields, "Importar arquivo .md", import_file)
+        fields.pack_start(status, False, False, 0)
+        dialog.show_all()
+        result = dialog.run()
+        terms = parse_glossary(buffer.get_text(*buffer.get_bounds(), False))
+        dialog.destroy()
+        if result == Gtk.ResponseType.ACCEPT:
+            self.save_preference("transcription_vocabulary", terms)
 
     def build_preferences(self, box):
         settings = Gtk.Expander(label="Monitor, microfone e atalhos")
@@ -424,7 +532,7 @@ class App(Gtk.Application):
         if self.transcription_job:
             if not self.resume_after_transcription:
                 self.resume_after_transcription = True
-                self.transcription_job.force_exit()
+                self.transcription_job.send_signal(signal.SIGTERM)
                 self.update_recording_controls()
             return
         if self.session is None:

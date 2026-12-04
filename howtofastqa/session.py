@@ -16,6 +16,7 @@ def xdg_path(variable, fallback):
 
 DATA = xdg_path("XDG_DATA_HOME", ".local/share") / "howtofastqa"
 CONFIG = xdg_path("XDG_CONFIG_HOME", ".config") / "howtofastqa" / "config.json"
+QWEN = DATA / "qwen-asr"
 
 
 def atomic_write(path, content):
@@ -96,6 +97,9 @@ class Session:
         elif kind == "block_stopped":
             block = next(block for block in self.blocks if block["id"] == event["id"])
             block.update(status=event["status"], duration=event["duration"])
+        elif kind == "transcription_result":
+            block = next(block for block in self.blocks if block["id"] == event["id"])
+            block["transcription_error"] = event.get("error")
         elif kind == "print_saved":
             self.prints.append(event)
         elif kind == "error":
