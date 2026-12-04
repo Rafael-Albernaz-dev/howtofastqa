@@ -19,6 +19,7 @@ import shortcuts
 from session import CONFIG, DATA, Session, atomic_write, monitors, read_json, write_json
 
 APP_ID = "io.github.howtofastqa.HowToFastQA"
+ICON_PATH = Path(__file__).with_name("howtofastqa.svg").resolve()
 FLAGS = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
 
 
@@ -58,7 +59,7 @@ class App(Gtk.Application):
             except (OSError, ValueError):
                 self.status = "Preferências ilegíveis"
         self.indicator = Indicator.Indicator.new(
-            APP_ID, "audio-input-microphone-symbolic", Indicator.IndicatorCategory.APPLICATION_STATUS
+            APP_ID, str(ICON_PATH), Indicator.IndicatorCategory.APPLICATION_STATUS
         )
         self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
         menu = Gtk.Menu()
@@ -234,6 +235,7 @@ class App(Gtk.Application):
 
     def build_window(self):
         self.window = Gtk.ApplicationWindow(application=self, title="HowToFastQA")
+        self.window.set_icon_from_file(str(ICON_PATH))
         self.window.set_default_size(455, -1)
         self.window.connect("delete-event", lambda window, _: window.hide_on_delete())
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, border_width=20)

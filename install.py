@@ -16,11 +16,11 @@ def desktop_exec(path):
     return f'"{value}"'
 
 
-def desktop(path, launcher, *, background):
+def desktop(path, launcher, icon, *, background):
     fields = [
         "[Desktop Entry]", "Type=Application", "Name=HowToFastQA",
         "Comment=Gravação e evidências de homologação",
-        "Icon=audio-input-microphone", "Terminal=false",
+        f"Icon={icon}", "Terminal=false",
         f"Exec={desktop_exec(launcher)}" + (" --background" if background else ""),
     ]
     atomic_write(path, ("\n".join(fields) + "\n").encode())
@@ -71,11 +71,14 @@ def main():
     code.mkdir(parents=True, exist_ok=True)
     for path in (root / "howtofastqa").glob("*.py"):
         atomic_write(code / path.name, path.read_bytes())
+    icon = code / "howtofastqa.svg"
+    atomic_write(icon, (root / "howtofastqa" / icon.name).read_bytes())
+    icon.chmod(0o644)
     target = shlex.quote(str(code / "app.py"))
     atomic_write(launcher, f'#!/bin/sh\nexec /usr/bin/python3 {target} "$@"\n'.encode())
     launcher.chmod(0o755)
-    desktop(menu, launcher, background=False)
-    desktop(autostart, launcher, background=True)
+    desktop(menu, launcher, icon, background=False)
+    desktop(autostart, launcher, icon, background=True)
     if args.configure_defaults:
         import gi
 
