@@ -1,38 +1,66 @@
 # HowToFastQA
 
-Utilitário para narrar uma homologação e registrar evidências no GNOME. O painel indica o estado do microfone. Dois atalhos permitem iniciar ou parar um bloco de áudio e salvar um print sem trocar de janela.
+Record your QA walkthrough on GNOME, capture screenshots without switching windows, and generate a Markdown report that puts the transcript and screenshots on the same timeline. The GNOME panel indicator shows when the microphone is recording.
 
-## Ambiente
+## Requirements
 
-Ubuntu com GNOME em X11, extensão Ubuntu AppIndicators, GTK 3 e Ayatana para Python, PipeWire, Flameshot e XRandR. No Ubuntu, os pacotes de interface são `python3-gi`, `gir1.2-gtk-3.0` e `gir1.2-ayatanaappindicator3-0.1`. A preparação do modelo usa também `python3-venv`.
+- Ubuntu on x86-64 with GNOME running on X11 and the Ubuntu AppIndicators extension enabled.
+- Python 3, GTK 3, and Ayatana AppIndicator. The Ubuntu packages are `python3-gi`, `gir1.2-gtk-3.0`, and `gir1.2-ayatanaappindicator3-0.1`.
+- PipeWire, Flameshot, and XRandR for audio capture, screenshots, and monitor selection, plus `curl` for the initial model download.
 
-## Instalação e uso
+## Install and configure
 
 ```bash
 /usr/bin/python3 install.py
+/usr/bin/python3 install.py --prepare-model
 ~/.local/bin/howtofastqa
 ```
 
-O instalador cria a entrada de aplicativo e inicia o indicador ocioso nos próximos logins. Abra **Configurar** no painel, selecione o monitor e o microfone e defina os dois atalhos. A caixa mostra as teclas conforme você pressiona. Clique em **Salvar** para confirmar a combinação. Você pode escolher uma entrada direta do microfone caso os efeitos do sistema cortem a voz.
+The installer adds HowToFastQA to the application menu and starts the panel indicator at login. The model setup downloads about 600 MB once. After setup, transcription runs locally with no API key or internet connection.
 
-Crie uma sessão, clique em **Gravar** e aguarde **Gravando**. Use o segundo atalho para salvar um PNG no monitor escolhido. Clique em **Pausar** para fechar o WAV. Clique em **Gravar** novamente para continuar na mesma sessão. Cada sessão tem uma pasta própria em `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`.
+Open **Configurar** (Settings) from the panel indicator to select a monitor and microphone and set the two keyboard shortcuts. The shortcut editor previews the keys as you press them. Click **Salvar** (Save) to confirm. If the system's audio effects cut off your voice, try selecting the microphone's direct input.
 
-Para remover o app, feche o indicador e execute `/usr/bin/python3 install.py --uninstall`. As sessões são preservadas.
+To set the suggested shortcuts during installation, run `/usr/bin/python3 install.py --configure-defaults`. The defaults are **Ctrl+Alt+Shift+A** to start or pause recording and **Ctrl+Alt+Shift+P** to capture a screenshot. Existing HowToFastQA shortcuts are kept.
 
-- [Arquitetura](docs/architecture.md)
-- [Slices](docs/slices.md)
-- [Roteiro de validação](docs/qa.md)
+## Record a QA session
 
-## Transcrição e relatório
+1. Enter a session name and click **Nova sessão** (New session).
+2. Click **Gravar** (Record) and wait for **Gravando** (Recording).
+3. Use the screenshot shortcut to capture a PNG from the selected monitor.
+4. Click **Pausar** (Pause) to close the WAV file and start transcription. Click **Gravar** again to continue in the same session.
 
-Prepare o modelo uma vez antes da primeira sessão. Isso instala o motor em um ambiente Python isolado e baixa o Whisper base multilíngue.
+Each session has its own folder under `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`. Use **Abrir pasta da sessão** (Open session folder) to find its WAV files, screenshots, and report.
 
-```bash
-/usr/bin/python3 install.py --prepare-model
+## Transcription and glossary
+
+HowToFastQA uses Qwen3-ASR 0.6B with automatic language detection and two CPU threads during transcription. The timeline uses the approximate positions of speech segments in the original WAV.
+
+Open **Glossário da transcrição** (Transcription glossary) to enter terms or use **Importar arquivo .md** (Import Markdown file). Separate terms with semicolons or put one term per line. For example:
+
+```text
+PPPoE; FastTrack; VLAN; Device Settings
 ```
 
-Se preferir entrar com os atalhos iniciais, instale com `/usr/bin/python3 install.py --configure-defaults`. O app propõe **Ctrl+Alt+Shift+A** para áudio e **Ctrl+Alt+Shift+P** para print. Atalhos previamente definidos pelo HowToFastQA são preservados.
+Click **Salvar** to keep the list. If you edit the Markdown file later, import it again to update the glossary. The glossary standardizes spellings already present in the transcript, such as `fast track` to `FastTrack`.
 
-Ao pausar, o Whisper transcreve os blocos pendentes em português e o app atualiza o Markdown automaticamente. O processamento usa CPU em baixa prioridade. Se você retomar a gravação antes de concluir, o app interrompe o processamento e tenta o bloco pendente na próxima pausa. **Tentar transcrição pendente** permite repetir após uma falha.
+If you resume recording during transcription, the app stops processing and retries the pending block the next time you pause. Transcription failures appear in the app and in the Markdown. Use **Tentar transcrição pendente** (Retry pending transcription) after a failure or **Retranscrever bloco** (Retranscribe block) to process an existing WAV again.
 
-**Abrir Markdown** gera `evidencias.md` com linhas do tempo e links relativos. Para editar, salve o texto final em outro arquivo na mesma pasta. Opcionalmente, forneça o Markdown e os PNGs escolhidos a um agente para redigir o relatório. A transcrição roda offline após a preparação e o app não envia os arquivos de QA.
+## Markdown report
+
+The app updates `evidencias.md` as it transcribes blocks. **Abrir Markdown** (Open Markdown) opens the report, which contains timestamped speech and relative links to screenshots and audio. Save manual edits to a separate file in the session folder so the links keep working.
+
+## Uninstall
+
+Close the panel indicator, then run:
+
+```bash
+/usr/bin/python3 install.py --uninstall
+```
+
+Saved sessions are kept.
+
+## Project documentation
+
+- [Architecture](docs/architecture.md)
+- [Implementation milestones](docs/slices.md)
+- [QA checklist](docs/qa.md)
