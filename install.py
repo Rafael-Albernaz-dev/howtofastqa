@@ -56,11 +56,14 @@ def main():
         import gi
 
         gi.require_version("Gtk", "3.0")
+        from gi.repository import Gio
+
         sys.path.insert(0, str(root / "howtofastqa"))
         import shortcuts
 
         for action in shortcuts.ACTIONS:
             shortcuts.save(action, "")
+        Gio.Settings.sync()
         for path in (launcher, autostart, menu):
             path.unlink(missing_ok=True)
         if code.is_dir():
@@ -83,6 +86,8 @@ def main():
         import gi
 
         gi.require_version("Gtk", "3.0")
+        from gi.repository import Gio
+
         sys.path.insert(0, str(code))
         import shortcuts
 
@@ -92,6 +97,7 @@ def main():
                     shortcuts.save(action, shortcuts.canonical(default))
                 except ValueError as error:
                     print(f"{shortcuts.ACTIONS[action]}: {error} Configure na janela de preferências.")
+        Gio.Settings.sync()
     print(f"HowToFastQA instalado. Abra pelo menu de aplicativos ou por {launcher}.")
 
 

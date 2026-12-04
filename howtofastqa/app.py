@@ -12,7 +12,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
 
 import report
 import shortcuts
@@ -308,35 +308,16 @@ class App(Gtk.Application):
 
     def shortcut_label(self, action, label):
         key, modifiers = Gtk.accelerator_parse(shortcuts.current(action))
-        return f"{label} · {Gtk.accelerator_get_label(key, modifiers) if key else 'Definir atalho'}"
+        return f"{label} · {shortcuts.combination_label(key, modifiers) if key else 'Definir atalho'}"
 
     def edit_shortcut(self, button, action, label):
-        dialog = Gtk.Dialog(title=label, transient_for=self.window, modal=True)
-        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Remover atalho", Gtk.ResponseType.REJECT)
-        dialog.get_content_area().pack_start(
-            Gtk.Label(label="Pressione um atalho com Ctrl, Alt ou Super.", margin=20),
-            True, True, 0,
-        )
-        chosen = []
-
-        def on_key(_, event):
-            modifiers = event.state & Gtk.accelerator_get_default_mod_mask()
-            substantial = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK
-            if modifiers & substantial and Gtk.accelerator_valid(event.keyval, modifiers):
-                chosen.append(Gtk.accelerator_name(Gdk.keyval_to_lower(event.keyval), modifiers))
-                dialog.response(Gtk.ResponseType.ACCEPT)
-                return True
-            return False
-
-        dialog.connect("key-press-event", on_key)
-        dialog.show_all()
-        result = dialog.run()
-        dialog.destroy()
-        if result in (Gtk.ResponseType.ACCEPT, Gtk.ResponseType.REJECT):
-            shortcuts.save(action, chosen[0] if chosen else "")
+        def update_button():
             button.set_label(self.shortcut_label(action, label))
             self.feedback("Atalho atualizado.")
+
+        dialog = shortcuts.ShortcutEditor(self.window, action, update_button)
+        dialog.show_all()
+        dialog.present()
 
     def toggle(self):
         if self.transcription_job:

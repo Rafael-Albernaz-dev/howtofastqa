@@ -13,7 +13,7 @@ Ubuntu com GNOME em X11, extensão Ubuntu AppIndicators, GTK 3 e Ayatana para Py
 ~/.local/bin/howtofastqa
 ```
 
-O instalador cria a entrada de aplicativo e inicia o indicador ocioso nos próximos logins. Abra **Configurar** no painel, selecione o monitor e defina os dois atalhos. O microfone padrão do Ubuntu é usado quando o campo está vazio. Para selecionar outro, indique o serial ou nome do nó obtido via `wpctl inspect ID`.
+O instalador cria a entrada de aplicativo e inicia o indicador ocioso nos próximos logins. Abra **Configurar** no painel, selecione o monitor e defina os dois atalhos. A caixa mostra as teclas conforme você pressiona. Clique em **Salvar** para confirmar a combinação. O microfone padrão do Ubuntu é usado quando o campo está vazio. Para selecionar outro, indique o serial ou nome do nó obtido via `wpctl inspect ID`.
 
 Crie uma sessão, inicie um bloco e aguarde **Gravando**. Use o segundo atalho para salvar um PNG no monitor escolhido. Encerre o bloco para finalizar o WAV. Cada sessão tem uma pasta própria em `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`.
 
