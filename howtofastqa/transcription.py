@@ -7,11 +7,12 @@ import signal
 import subprocess
 import sys
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryFile
 
 from glossary import format_terms
-from session import CONFIG, QWEN, read_json, write_json
+from session import CONFIG, QWEN, atomic_write, read_json, write_json
 
 RATE = 16000
 STARTED = "input_audio_buffer.speech_started"
@@ -20,10 +21,11 @@ COMPLETED = "conversation.item.input_audio_transcription.completed"
 FAILED = "conversation.item.input_audio_transcription.failed"
 
 
-def parse_events(events, duration):
+def parse_events(events, duration, on_progress=None):
     starts = {}
     ends = {}
     segments = []
+    progress = 0
     try:
         for line in events:
             event = json.loads(line)
@@ -43,6 +45,10 @@ def parse_events(events, duration):
                     raise ValueError("O Qwen retornou horários inválidos para um trecho.")
                 if text:
                     segments.append({"start": start, "end": end, "text": text})
+                percent = min(99, int(end * 100 / duration))
+                if on_progress and percent > progress:
+                    progress = percent
+                    on_progress(percent)
     except (KeyError, TypeError, AttributeError, json.JSONDecodeError):
         raise ValueError("O Qwen retornou uma transcrição em formato inválido.") from None
     if starts or ends:
@@ -52,7 +58,12 @@ def parse_events(events, duration):
     return sorted(segments, key=lambda segment: segment["start"])
 
 
-def transcribe(path, output, vocabulary):
+def read_events(stream, duration, on_progress):
+    with stream:
+        return parse_events(stream, duration, on_progress)
+
+
+def transcribe(path, output, vocabulary, on_progress=None):
     speech = QWEN / "speech"
     model = QWEN / "qwen3-asr-0.6b-q5_k.gguf"
     vad = QWEN / "silero-vad.gguf"
@@ -64,12 +75,15 @@ def transcribe(path, output, vocabulary):
         "--vad", vad, "--format", "json", "-",
     ]
 
-    with wave.open(str(path), "rb") as audio, TemporaryFile() as events, TemporaryFile() as errors:
+    with wave.open(str(path), "rb") as audio, TemporaryFile() as errors:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, RATE):
             raise ValueError("Formato esperado: WAV PCM mono, 16 bits, 16 kHz.")
         duration = audio.getnframes() / RATE
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=events, stderr=errors) as process:
+        with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+        ) as process:
             try:
+                events = reader.submit(read_events, process.stdout, duration, on_progress)
                 frames_left = audio.getnframes()
                 while frames_left:
                     frames = min(RATE * 4, frames_left)
@@ -90,8 +104,7 @@ def transcribe(path, output, vocabulary):
                 details = errors.read().decode("utf-8", errors="replace").strip().splitlines()
                 reason = next((line for line in reversed(details) if line.startswith("speech:")), "")
                 raise ValueError(f"Falha no motor local Qwen (código {process.returncode}). {reason}".strip())
-        events.seek(0)
-        segments = parse_events(events, duration)
+            segments = events.result()
         for segment in segments:
             segment["text"] = format_terms(segment["text"], vocabulary)
         write_json(output, segments)
@@ -101,6 +114,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("audio", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--progress-file", type=Path)
     args = parser.parse_args()
 
     def cancel(*_):
@@ -109,7 +123,12 @@ def main():
     signal.signal(signal.SIGTERM, cancel)
     try:
         config = read_json(CONFIG) if CONFIG.is_file() else {}
-        transcribe(args.audio, args.output, config.get("transcription_vocabulary", []))
+
+        def publish_progress(percent):
+            atomic_write(args.progress_file, str(percent).encode("ascii"))
+
+        transcribe(args.audio, args.output, config.get("transcription_vocabulary", []),
+                   publish_progress if args.progress_file else None)
     except (OSError, EOFError, wave.Error, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1

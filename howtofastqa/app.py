@@ -3,17 +3,20 @@
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
 import wave
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk
 
 import report
 import shortcuts
@@ -37,6 +40,22 @@ def monitor_options():
     return monitors(output)
 
 
+def window_overlaps_capture(window, geometry):
+    if not window or not window.get_mapped():
+        return False
+    width, height, left, top = map(int, re.fullmatch(
+        r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", geometry
+    ).groups())
+    frame = window.get_window().get_frame_extents()
+    scale = window.get_scale_factor()
+    return (
+        frame.x * scale < left + width
+        and (frame.x + frame.width) * scale > left
+        and frame.y * scale < top + height
+        and (frame.y + frame.height) * scale > top
+    )
+
+
 def audio_sources(output):
     sources = []
     for item in json.loads(output):
@@ -57,8 +76,11 @@ class App(Gtk.Application):
         self.config = {}
         self.session = None
         self.recorder = None
-        self.capture_job = None
+        self.capture_pending = False
         self.transcription_job = None
+        self.progress_directory = None
+        self.progress_source = None
+        self.transcription_percent = None
         self.transcribe_on_pause = False
         self.resume_after_transcription = False
         self.block = None
@@ -108,6 +130,7 @@ class App(Gtk.Application):
             ("Tentar transcrição pendente", self.transcribe),
             ("Retranscrever bloco", self.retranscribe),
             ("Abrir Markdown", self.open_report),
+            ("Copiar Markdown", self.copy_report),
             ("Abrir pasta da sessão", self.open_session),
             ("Sair", self.request_exit),
         )
@@ -154,10 +177,10 @@ class App(Gtk.Application):
 
     def update_recording_controls(self):
         if self.window:
-            self.play_button.set_sensitive(not (self.recorder or self.capture_job or self.resume_after_transcription))
+            self.play_button.set_sensitive(not (self.recorder or self.capture_pending or self.resume_after_transcription))
             self.pause_button.set_sensitive(bool(self.recorder and not self.stopping))
             self.capture_button.set_sensitive(
-                self.started is not None and not self.stopping and not self.capture_job
+                self.started is not None and not self.stopping and not self.capture_pending
             )
 
     def recording_elapsed(self):
@@ -193,14 +216,14 @@ class App(Gtk.Application):
             print(message, file=sys.stderr, flush=True)
 
     def request_exit(self):
-        if self.recorder or self.capture_job or self.transcription_job:
+        if self.recorder or self.capture_pending or self.transcription_job:
             self.feedback("Encerre a coleta ou aguarde o processamento antes de sair.", error=True)
             return GLib.SOURCE_REMOVE
         self.quit()
         return GLib.SOURCE_REMOVE
 
     def new_session(self):
-        if self.recorder or self.capture_job or self.transcription_job:
+        if self.recorder or self.capture_pending or self.transcription_job:
             raise ValueError("Encerre a coleta atual antes de abrir uma nova sessão.")
         title = self.title_entry.get_text().strip()
         if not title:
@@ -210,13 +233,14 @@ class App(Gtk.Application):
     def select_session(self, session):
         self.session = session
         self.transcribe_on_pause = False
+        self.show_transcription_progress(None)
         config = {**self.config, "last_session": session.root.name}
         write_json(CONFIG, config)
         self.config = config
         self.set_status(f"Sessão · {session.title}")
 
     def reopen_session(self):
-        if self.recorder or self.capture_job or self.transcription_job:
+        if self.recorder or self.capture_pending or self.transcription_job:
             raise ValueError("Encerre a atividade atual antes de trocar de sessão.")
         root = DATA / "sessions"
         if not root.is_dir():
@@ -236,13 +260,22 @@ class App(Gtk.Application):
                 raise ValueError("Selecione uma pasta de sessão do HowToFastQA.")
             self.select_session(Session.load(folder))
 
-    def open_report(self):
+    def export_report(self):
         if not self.session:
             raise ValueError("Nenhuma sessão selecionada.")
-        if self.recorder or self.capture_job:
+        if self.recorder or self.capture_pending:
             raise ValueError("Encerre a coleta antes de exportar o Markdown.")
-        path = report.export(self.session)
-        Gio.AppInfo.launch_default_for_uri(path.as_uri(), None)
+        return report.export(self.session)
+
+    def open_report(self):
+        Gio.AppInfo.launch_default_for_uri(self.export_report().as_uri(), None)
+
+    def copy_report(self):
+        text = self.export_report().read_text(encoding="utf-8")
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+        self.feedback("Markdown copiado para a área de transferência.", notify=True)
 
     def pending_block(self):
         return next(
@@ -252,7 +285,7 @@ class App(Gtk.Application):
         )
 
     def process_paused_blocks(self):
-        if not self.transcribe_on_pause or self.recorder or self.capture_job or self.transcription_job:
+        if not self.transcribe_on_pause or self.recorder or self.capture_pending or self.transcription_job:
             return
         if self.pending_block() is None:
             self.transcribe_on_pause = False
@@ -263,7 +296,7 @@ class App(Gtk.Application):
     def check_transcription_session(self):
         if not self.session:
             raise ValueError("Nenhuma sessão selecionada.")
-        if self.recorder or self.capture_job or self.transcription_job:
+        if self.recorder or self.capture_pending or self.transcription_job:
             raise ValueError("Encerre a coleta ou aguarde o processamento atual.")
 
     def transcribe(self):
@@ -302,20 +335,55 @@ class App(Gtk.Application):
         try:
             script = Path(__file__).with_name("transcription.py")
             output = report.transcript_path(self.session, block)
+            self.progress_directory = TemporaryDirectory(prefix="howtofastqa-progress-")
+            progress_file = Path(self.progress_directory.name) / "percent"
             self.transcription_job = spawn(
-                "nice", "-n", "10", sys.executable, script, self.session.root / block["file"], output
+                "nice", "-n", "10", sys.executable, script, self.session.root / block["file"], output,
+                "--progress-file", progress_file
             )
         except (OSError, ValueError, GLib.Error) as error:
+            self.stop_progress_monitor()
             self.transcription_failed(block, str(error))
             return
+        self.show_transcription_progress(0)
+        self.progress_source = GLib.timeout_add(200, self.read_transcription_progress, progress_file)
         self.transcription_job.communicate_utf8_async(
             None, None, self.transcription_finished, (block, output)
         )
         self.set_status(f"Qwen local · transcrevendo bloco {block['id']:03d}…")
         self.feedback(f"Processando o bloco {block['id']:03d} neste computador.")
 
+    def show_transcription_progress(self, percent):
+        self.transcription_percent = percent
+        if self.window:
+            if percent is None:
+                self.progress_bar.hide()
+                return
+            self.progress_bar.set_fraction(percent / 100)
+            text = "Preparando Qwen · 0%" if percent == 0 else f"Transcrição · {percent}%"
+            self.progress_bar.set_text(text)
+            self.progress_bar.show()
+
+    def read_transcription_progress(self, path):
+        try:
+            percent = int(path.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            return GLib.SOURCE_CONTINUE
+        if self.transcription_percent < percent < 100:
+            self.show_transcription_progress(percent)
+        return GLib.SOURCE_CONTINUE
+
+    def stop_progress_monitor(self):
+        if self.progress_source is not None:
+            GLib.source_remove(self.progress_source)
+            self.progress_source = None
+        if self.progress_directory is not None:
+            self.progress_directory.cleanup()
+            self.progress_directory = None
+
     def transcription_failed(self, block, message):
         self.transcribe_on_pause = False
+        self.show_transcription_progress(None)
         self.set_status(f"Bloco {block['id']:03d} · falha na transcrição")
         self.feedback(message, error=True)
         self.perform(lambda: self.session.note("transcription_result", id=block["id"], error=message))
@@ -323,8 +391,10 @@ class App(Gtk.Application):
 
     def transcription_finished(self, process, result, job):
         self.transcription_job = None
+        self.stop_progress_monitor()
         if self.resume_after_transcription:
             self.resume_after_transcription = False
+            self.show_transcription_progress(None)
             self.set_status("Transcrição interrompida para gravar")
             self.perform(self.start_recording)
             return
@@ -337,6 +407,7 @@ class App(Gtk.Application):
         except (OSError, ValueError, GLib.Error) as error:
             self.transcription_failed(block, str(error))
             return
+        self.show_transcription_progress(100)
         if not self.perform(lambda: self.finish_report(block)):
             self.transcribe_on_pause = False
             self.set_status("Transcrição salva · falha ao atualizar o Markdown")
@@ -374,6 +445,8 @@ class App(Gtk.Application):
         self.clock_label = Gtk.Label(xalign=1)
         header.pack_start(self.clock_label, False, False, 0)
         box.pack_start(header, False, False, 0)
+        self.progress_bar = Gtk.ProgressBar(show_text=True, no_show_all=True)
+        box.pack_start(self.progress_bar, False, False, 0)
 
         self.title_entry = Gtk.Entry(placeholder_text="Nome da sessão")
         box.pack_start(self.title_entry, False, False, 0)
@@ -383,12 +456,15 @@ class App(Gtk.Application):
         self.play_button = self.add_button(controls, "Gravar", self.start_recording, icon="media-playback-start-symbolic")
         self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
         self.capture_button = self.add_button(
-            controls, "Tirar print", lambda: self.capture(hide_window=True), icon="camera-photo-symbolic"
+            controls, "Tirar print", lambda: self.capture(from_window=True), icon="camera-photo-symbolic"
         )
         box.pack_start(controls, False, False, 0)
         self.add_button(box, "Tentar transcrição pendente", self.transcribe)
         self.add_button(box, "Retranscrever bloco", self.retranscribe)
-        self.add_button(box, "Abrir Markdown", self.open_report)
+        report_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True, spacing=8)
+        self.add_button(report_actions, "Abrir Markdown", self.open_report)
+        self.add_button(report_actions, "Copiar Markdown", self.copy_report, icon="edit-copy-symbolic")
+        box.pack_start(report_actions, False, False, 0)
         self.add_button(box, "Abrir pasta da sessão", self.open_session)
         self.add_button(box, "Glossário da transcrição", self.edit_vocabulary)
         self.build_preferences(box)
@@ -397,6 +473,7 @@ class App(Gtk.Application):
         box.pack_start(self.feedback_label, False, False, 0)
         self.update_recording_controls()
         self.update_recording_clock()
+        self.show_transcription_progress(self.transcription_percent)
 
     def add_button(self, box, label, action, *, icon=None):
         button = Gtk.Button(label=label)
@@ -564,7 +641,7 @@ class App(Gtk.Application):
     def start_recording(self):
         if self.recorder:
             return
-        if self.capture_job:
+        if self.capture_pending:
             raise ValueError("Aguarde o print anterior.")
         self.transcribe_on_pause = False
         if self.transcription_job:
@@ -575,6 +652,7 @@ class App(Gtk.Application):
             return
         if self.session is None:
             self.select_session(Session.create("Sessão de QA"))
+        self.show_transcription_progress(None)
         block = len(self.session.blocks) + 1
         relative = f"audio/bloco-{block:03d}.wav"
         path = self.session.root / relative
@@ -641,10 +719,10 @@ class App(Gtk.Application):
             self.feedback(error.strip() or "Confira a entrada de áudio.", error=True)
         self.process_paused_blocks()
 
-    def capture(self, *, hide_window=False):
+    def capture(self, *, from_window=False):
         if self.started is None or self.stopping:
             raise ValueError("Inicie um bloco de áudio antes de salvar o print.")
-        if self.capture_job:
+        if self.capture_pending:
             raise ValueError("Já existe um print em andamento.")
         if os.environ.get("XDG_SESSION_TYPE") != "x11":
             raise ValueError("A captura desta versão requer GNOME em X11.")
@@ -657,26 +735,40 @@ class App(Gtk.Application):
         elapsed = round(self.recording_elapsed(), 3)
         index = len(self.session.prints) + 1
         relative = f"evidencias/{index:03d}.png"
-        window = self.window if hide_window and self.window and self.window.get_visible() else None
-        if window:
-            window.hide()
-            window.get_display().sync()
-        try:
-            self.capture_job = spawn("flameshot", "full", "--region", options[selected][0], "--raw")
-        except GLib.Error:
-            if window:
-                window.show()
-            raise
+        geometry = options[selected][0]
+        self.capture_pending = True
         self.update_recording_controls()
-        self.capture_job.communicate_async(None, None, self.capture_finished,
-                                           (relative, self.block, elapsed, selected, window))
+        restore = None
+        if from_window and window_overlaps_capture(self.window, geometry):
+            restore = (self.window, self.window.props.opacity)
+            self.window.props.opacity = 0
+        metadata = (relative, self.block, elapsed, selected, restore)
+        if restore:
+            GLib.timeout_add(75, self.start_capture, geometry, metadata)
+        else:
+            self.start_capture(geometry, metadata)
+
+    def restore_capture_controls(self, restore):
+        self.capture_pending = False
+        if restore:
+            window, opacity = restore
+            window.props.opacity = opacity
+        self.update_recording_controls()
+
+    def start_capture(self, geometry, metadata):
+        try:
+            process = spawn("flameshot", "full", "--region", geometry, "--raw")
+        except (OSError, GLib.Error) as error:
+            self.restore_capture_controls(metadata[-1])
+            self.feedback(str(error), error=True)
+            self.process_paused_blocks()
+        else:
+            process.communicate_async(None, None, self.capture_finished, metadata)
+        return GLib.SOURCE_REMOVE
 
     def capture_finished(self, process, result, metadata):
-        self.capture_job = None
-        self.update_recording_controls()
-        relative, block, elapsed, monitor, window = metadata
-        if window:
-            window.show()
+        relative, block, elapsed, monitor, restore = metadata
+        self.restore_capture_controls(restore)
 
         def save():
             _, output, errors = process.communicate_finish(result)

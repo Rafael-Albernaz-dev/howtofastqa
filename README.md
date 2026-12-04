@@ -26,7 +26,7 @@ To set the suggested shortcuts during installation, run `/usr/bin/python3 instal
 
 1. Enter a session name and click **Nova sessão** (New session).
 2. Click **Gravar** (Record) and wait for **Gravando** (Recording). The **Tempo de gravação** (Recording time) display shows the current block's elapsed time in `HH:MM:SS`.
-3. While recording, click **Tirar print** (Take screenshot) beside the recording controls or use the shortcut to capture a PNG from the selected monitor. The button temporarily hides the app window so it stays out of the screenshot. The report records the screenshot's time within the audio block.
+3. While recording, click **Tirar print** (Take screenshot) beside the recording controls or use the shortcut to capture a PNG from the selected monitor. If the app window overlaps that monitor, the button briefly makes it transparent while keeping it in place. The report records the screenshot's time within the audio block.
 4. Click **Pausar** (Pause) to close the WAV file and start transcription. The timer shows the duration of the saved block. Click **Gravar** again to start a new block and reset the timer.
 
 Each session has its own folder under `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`. Use **Abrir pasta da sessão** (Open session folder) to find its WAV files, screenshots, and report.
@@ -43,11 +43,11 @@ PPPoE; FastTrack; VLAN; Device Settings
 
 Click **Salvar** to keep the list. If you edit the Markdown file later, import it again to update the glossary. The glossary standardizes spellings already present in the transcript, such as `fast track` to `FastTrack`.
 
-If you resume recording during transcription, the app stops processing and retries the pending block the next time you pause. Transcription failures appear in the app and in the Markdown. Use **Tentar transcrição pendente** (Retry pending transcription) after a failure or **Retranscrever bloco** (Retranscribe block) to process an existing WAV again.
+The progress bar shows an estimated percentage based on the position of the last completed speech segment in the WAV. If you resume recording during transcription, the app stops processing and retries the pending block the next time you pause. Transcription failures appear in the app and in the Markdown. Use **Tentar transcrição pendente** (Retry pending transcription) after a failure or **Retranscrever bloco** (Retranscribe block) to process an existing WAV again.
 
 ## Markdown report
 
-The app updates `evidencias.md` as it transcribes blocks. **Abrir Markdown** (Open Markdown) opens the report, which contains timestamped speech and relative links to screenshots and audio. Save manual edits to a separate file in the session folder so the links keep working.
+The app updates `evidencias.md` as it transcribes blocks. **Abrir Markdown** (Open Markdown) opens the report. **Copiar Markdown** (Copy Markdown) copies the report text to the clipboard for pasting into another tool or agent. The report contains timestamped speech and relative links to screenshots and audio. Attach the PNGs separately when the recipient cannot access the session folder. Save manual edits to a separate file in the same folder so the links keep working.
 
 ## Uninstall
 

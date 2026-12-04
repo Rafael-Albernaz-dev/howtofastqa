@@ -78,6 +78,20 @@ class TranscriptionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "não concluiu todos os trechos"):
             transcription.parse_events([json.dumps(event)], 1)
 
+    def test_progress_advances_when_speech_is_transcribed(self):
+        events = [
+            {"type": transcription.STARTED, "item_id": "first", "audio_start_ms": 0},
+            {"type": transcription.STOPPED, "item_id": "first", "audio_end_ms": 3000},
+            {"type": transcription.STARTED, "item_id": "second", "audio_start_ms": 3100},
+            {"type": transcription.STOPPED, "item_id": "second", "audio_end_ms": 8000},
+            {"type": transcription.COMPLETED, "item_id": "first", "transcript": "Primeiro trecho."},
+            {"type": transcription.COMPLETED, "item_id": "second", "transcript": "Segundo trecho."},
+        ]
+        progress = []
+        with self.setup_engine("\n".join(json.dumps(event) for event in events)):
+            transcription.transcribe(self.wav, self.output, [], progress.append)
+        self.assertEqual(progress, [37, 99])
+
     def test_semicolon_markdown_keeps_phrases_and_deduplicates(self):
         glossary = "# Glossário\n\n- `PPPoE`; **Device Settings**; VLAN\n1. pppoe\nC++; Wi-Fi\n"
         self.assertEqual(parse_glossary(glossary), ["PPPoE", "Device Settings", "VLAN", "C++", "Wi-Fi"])
