@@ -1,0 +1,66 @@
+#!/usr/bin/python3
+"""Install or remove the application for the current GNOME user."""
+
+import argparse
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+from howtofastqa.session import DATA, atomic_write, xdg_path
+
+
+def desktop_exec(path):
+    value = str(path).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{value}"'
+
+
+def desktop(path, launcher, *, background):
+    fields = [
+        "[Desktop Entry]", "Type=Application", "Name=HowToFastQA",
+        "Comment=Gravação e evidências de homologação",
+        "Icon=audio-input-microphone", "Terminal=false",
+        f"Exec={desktop_exec(launcher)}" + (" --background" if background else ""),
+    ]
+    atomic_write(path, ("\n".join(fields) + "\n").encode())
+    path.chmod(0o644)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--uninstall", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent
+    code = DATA / "app"
+    launcher = Path.home() / ".local/bin/howtofastqa"
+    autostart = xdg_path("XDG_CONFIG_HOME", ".config") / "autostart/howtofastqa.desktop"
+    menu = DATA.parent / "applications/howtofastqa.desktop"
+    if args.uninstall:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        sys.path.insert(0, str(root / "howtofastqa"))
+        import shortcuts
+
+        for action in shortcuts.ACTIONS:
+            shortcuts.save(action, "")
+        for path in (launcher, autostart, menu):
+            path.unlink(missing_ok=True)
+        if code.is_dir():
+            shutil.rmtree(code)
+        print(f"HowToFastQA removido. Sessões preservadas em {DATA / 'sessions'}.")
+        return
+
+    code.mkdir(parents=True, exist_ok=True)
+    for path in (root / "howtofastqa").glob("*.py"):
+        atomic_write(code / path.name, path.read_bytes())
+    target = shlex.quote(str(code / "app.py"))
+    atomic_write(launcher, f'#!/bin/sh\nexec /usr/bin/python3 {target} "$@"\n'.encode())
+    launcher.chmod(0o755)
+    desktop(menu, launcher, background=False)
+    desktop(autostart, launcher, background=True)
+    print(f"HowToFastQA instalado. Abra pelo menu de aplicativos ou por {launcher}.")
+
+
+if __name__ == "__main__":
+    main()
