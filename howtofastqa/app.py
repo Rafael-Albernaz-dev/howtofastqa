@@ -1,6 +1,7 @@
 """HowToFastQA's GNOME indicator and capture controller."""
 
 import argparse
+import json
 import os
 import signal
 import sys
@@ -35,6 +36,20 @@ def monitor_options():
     return monitors(output)
 
 
+def audio_sources(output):
+    sources = []
+    for item in json.loads(output):
+        props = (item.get("info") or {}).get("props", {})
+        kind = props.get("media.class")
+        name = props.get("node.name")
+        if not name or kind not in ("Audio/Source", "Audio/Source/Virtual"):
+            continue
+        description = props.get("node.description") or props.get("node.nick") or name
+        label = f"{description} · virtual" if kind.endswith("/Virtual") else description
+        sources.append((name, label))
+    return sources
+
+
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
@@ -43,6 +58,7 @@ class App(Gtk.Application):
         self.recorder = None
         self.capture_job = None
         self.transcription_job = None
+        self.transcribe_on_pause = False
         self.resume_after_transcription = False
         self.block = None
         self.started = None
@@ -56,8 +72,14 @@ class App(Gtk.Application):
         if CONFIG.exists():
             try:
                 self.config = read_json(CONFIG)
+                recent = self.config.get("last_session")
+                if recent and Path(recent).name == recent:
+                    folder = DATA / "sessions" / recent
+                    if (folder / "sessao.json").is_file():
+                        self.session = Session.load(folder)
+                        self.status = f"Sessão · {self.session.title}"
             except (OSError, ValueError):
-                self.status = "Preferências ilegíveis"
+                self.status = "Não foi possível carregar as preferências ou a sessão"
         self.indicator = Indicator.Indicator.new(
             APP_ID, str(ICON_PATH), Indicator.IndicatorCategory.APPLICATION_STATUS
         )
@@ -80,7 +102,7 @@ class App(Gtk.Application):
             ("Configurar", self.show_window),
             ("Iniciar ou parar áudio", self.toggle),
             ("Salvar print", self.capture),
-            ("Transcrever bloco pendente", self.transcribe),
+            ("Tentar transcrição pendente", self.transcribe),
             ("Abrir Markdown", self.open_report),
             ("Abrir pasta da sessão", self.open_session),
             ("Sair", self.request_exit),
@@ -123,6 +145,12 @@ class App(Gtk.Application):
         self.indicator.set_label("● REC" if self.started is not None else "", "")
         if self.window:
             self.status_label.set_text(message)
+            self.update_recording_controls()
+
+    def update_recording_controls(self):
+        if self.window:
+            self.play_button.set_sensitive(not (self.recorder or self.capture_job or self.resume_after_transcription))
+            self.pause_button.set_sensitive(bool(self.recorder and not self.stopping))
 
     def feedback(self, message, error=False):
         if self.window and self.window.get_visible():
@@ -147,8 +175,15 @@ class App(Gtk.Application):
         title = self.title_entry.get_text().strip()
         if not title:
             raise ValueError("Informe o nome da sessão.")
-        self.session = Session.create(title)
-        self.set_status(f"Sessão · {self.session.title}")
+        self.select_session(Session.create(title))
+
+    def select_session(self, session):
+        self.session = session
+        self.transcribe_on_pause = False
+        config = {**self.config, "last_session": session.root.name}
+        write_json(CONFIG, config)
+        self.config = config
+        self.set_status(f"Sessão · {session.title}")
 
     def reopen_session(self):
         if self.recorder or self.capture_job or self.transcription_job:
@@ -169,8 +204,7 @@ class App(Gtk.Application):
             folder = Path(selected).resolve()
             if folder.parent != root.resolve() or not (folder / "sessao.json").is_file():
                 raise ValueError("Selecione uma pasta de sessão do HowToFastQA.")
-            self.session = Session.load(folder)
-            self.set_status(f"Sessão · {self.session.title}")
+            self.select_session(Session.load(folder))
 
     def open_report(self):
         if not self.session:
@@ -180,18 +214,31 @@ class App(Gtk.Application):
         path = report.export(self.session)
         Gio.AppInfo.launch_default_for_uri(path.as_uri(), None)
 
+    def pending_block(self):
+        return next(
+            (item for item in self.session.blocks
+             if item["status"] == "ready" and not report.transcript_path(self.session, item).exists()),
+            None,
+        )
+
+    def process_paused_blocks(self):
+        if not self.transcribe_on_pause or self.recorder or self.capture_job or self.transcription_job:
+            return
+        if self.pending_block() is None:
+            self.transcribe_on_pause = False
+        elif not self.perform(self.transcribe):
+            self.transcribe_on_pause = False
+            self.set_status("Transcrição pendente · tente novamente")
+
     def transcribe(self):
         if not self.session:
             raise ValueError("Nenhuma sessão selecionada.")
         if self.recorder or self.capture_job or self.transcription_job:
             raise ValueError("Encerre a coleta ou aguarde o processamento atual.")
-        block = next(
-            (item for item in self.session.blocks
-             if item["status"] == "ready" and not report.transcript_path(self.session, item).exists()),
-            None,
-        )
+        block = self.pending_block()
         if block is None:
             raise ValueError("Nenhum bloco fechado aguardando transcrição.")
+        report.export(self.session)
         python = DATA / "whisper-env/bin/python"
         if not python.is_file() or not (DATA / "whisper-model/model.bin").is_file():
             raise ValueError("Modelo indisponível. Execute install.py --prepare-model.")
@@ -208,19 +255,25 @@ class App(Gtk.Application):
         if self.resume_after_transcription:
             self.resume_after_transcription = False
             self.set_status("Transcrição interrompida para gravar")
-            self.perform(self.toggle)
+            self.perform(self.start_recording)
             return
 
         def finish():
             _, _, error = process.communicate_utf8_finish(result)
             if not process.get_successful() or not output.is_file():
                 raise ValueError(error.strip().splitlines()[-1] if error.strip() else "Falha na transcrição.")
+            has_speech = bool(read_json(output))
             report.export(self.session)
+            self.set_status(
+                "Transcrição salva · Markdown atualizado"
+                if has_speech else "Nenhuma fala reconhecida · confira o WAV e o microfone"
+            )
 
         if self.perform(finish):
-            self.set_status("Transcrição salva")
+            self.process_paused_blocks()
         else:
-            self.set_status("Falha na transcrição")
+            self.transcribe_on_pause = False
+            self.set_status("Falha na transcrição · tente novamente")
 
     def open_session(self):
         if not self.session:
@@ -247,17 +300,24 @@ class App(Gtk.Application):
         box.pack_start(self.title_entry, False, False, 0)
         self.add_button(box, "Nova sessão", self.new_session)
         self.add_button(box, "Reabrir sessão", self.reopen_session)
-        self.add_button(box, "Iniciar ou parar áudio", self.toggle)
-        self.add_button(box, "Transcrever bloco pendente", self.transcribe)
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True, spacing=8)
+        self.play_button = self.add_button(controls, "Gravar", self.start_recording, icon="media-playback-start-symbolic")
+        self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
+        box.pack_start(controls, False, False, 0)
+        self.add_button(box, "Tentar transcrição pendente", self.transcribe)
         self.add_button(box, "Abrir Markdown", self.open_report)
         self.add_button(box, "Abrir pasta da sessão", self.open_session)
         self.build_preferences(box)
 
         self.feedback_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
         box.pack_start(self.feedback_label, False, False, 0)
+        self.update_recording_controls()
 
-    def add_button(self, box, label, action):
+    def add_button(self, box, label, action, *, icon=None):
         button = Gtk.Button(label=label)
+        if icon:
+            button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            button.set_always_show_image(True)
         button.connect("clicked", lambda _: self.perform(action))
         box.pack_start(button, False, False, 0)
         return button
@@ -283,22 +343,46 @@ class App(Gtk.Application):
             lambda: self.save_preference("monitor", combo.get_active_id())
         ))
         preferences.pack_start(monitor, False, False, 0)
-        microphone = Gtk.Entry(placeholder_text="Microfone padrão do Ubuntu")
-        microphone.set_text(self.config.get("microphone", ""))
-        microphone.set_tooltip_text("Opcional: serial ou nome do nó PipeWire. Vazio usa a entrada padrão.")
-        microphone.connect("activate", lambda field: self.perform(
-            lambda: self.save_preference("microphone", field.get_text().strip())
-        ))
+        microphone = Gtk.ComboBoxText()
+        microphone.append("", "Carregando entradas de áudio…")
+        microphone.set_active(0)
+        microphone.set_sensitive(False)
         preferences.pack_start(microphone, False, False, 0)
-        self.add_button(preferences, "Salvar microfone", lambda: self.save_preference(
-            "microphone", microphone.get_text().strip()
-        ))
+        self.perform(lambda: self.load_microphones(microphone))
         for action, label in shortcuts.ACTIONS.items():
             button = Gtk.Button(label=self.shortcut_label(action, label))
             button.connect("clicked", lambda widget, name=action, text=label: self.perform(
                 lambda: self.edit_shortcut(widget, name, text)
             ))
             preferences.pack_start(button, False, False, 0)
+
+    def load_microphones(self, combo):
+        process = spawn("pw-dump")
+        process.communicate_utf8_async(None, None, self.microphones_loaded, combo)
+
+    def microphones_loaded(self, process, result, combo):
+        def populate():
+            _, output, error = process.communicate_utf8_finish(result)
+            if not process.get_successful():
+                raise ValueError(error.strip() or "Não foi possível listar as entradas de áudio.")
+            sources = audio_sources(output)
+            combo.remove_all()
+            combo.append("", "Microfone padrão do Ubuntu")
+            for name, label in sources:
+                combo.append(name, label)
+            selected = self.config.get("microphone", "")
+            if not combo.set_active_id(selected):
+                combo.append(selected, f"{selected} · indisponível")
+                combo.set_active_id(selected)
+            combo.connect("changed", lambda widget: self.perform(
+                lambda: self.save_preference("microphone", widget.get_active_id())
+            ))
+            combo.set_sensitive(True)
+
+        if not self.perform(populate):
+            combo.remove_all()
+            combo.append("", "Entradas de áudio indisponíveis")
+            combo.set_active(0)
 
     def save_preference(self, key, value):
         config = {**self.config, key: value}
@@ -320,28 +404,38 @@ class App(Gtk.Application):
         dialog.present()
 
     def toggle(self):
+        if self.recorder:
+            self.pause_recording()
+        else:
+            self.start_recording()
+
+    def pause_recording(self):
+        if self.recorder and not self.stopping:
+            self.stopping = True
+            self.recorder.send_signal(signal.SIGINT)
+            self.set_status("Fechando áudio…")
+
+    def start_recording(self):
+        if self.recorder:
+            return
+        if self.capture_job:
+            raise ValueError("Aguarde o print anterior.")
+        self.transcribe_on_pause = False
         if self.transcription_job:
             if not self.resume_after_transcription:
                 self.resume_after_transcription = True
                 self.transcription_job.force_exit()
+                self.update_recording_controls()
             return
-        if self.recorder:
-            if not self.stopping:
-                self.stopping = True
-                self.recorder.send_signal(signal.SIGINT)
-                self.set_status("Fechando áudio…")
-            return
-        if self.capture_job:
-            raise ValueError("Aguarde o print anterior.")
         if self.session is None:
-            self.session = Session.create("Sessão de QA")
+            self.select_session(Session.create("Sessão de QA"))
         block = len(self.session.blocks) + 1
         relative = f"audio/bloco-{block:03d}.wav"
         path = self.session.root / relative
         path.parent.mkdir(exist_ok=True)
-        self.session.note("block_started", id=block, file=relative)
         argv = ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16"]
         target = self.config.get("microphone")
+        self.session.note("block_started", id=block, file=relative, source=target or "default")
         if target:
             argv.extend(("--target", target))
         try:
@@ -393,9 +487,11 @@ class App(Gtk.Application):
             "block_stopped", id=self.block, status="ready" if complete else "incomplete",
             duration=round(duration, 3),
         ))
-        self.set_status("Bloco salvo" if complete else "Bloco incompleto")
+        self.set_status("Pausado" if complete else "Bloco incompleto")
+        self.transcribe_on_pause = complete
         if not complete:
             self.feedback(error.strip() or "Confira a entrada de áudio.", error=True)
+        self.process_paused_blocks()
 
     def capture(self):
         if self.started is None or self.stopping:
@@ -414,11 +510,13 @@ class App(Gtk.Application):
         index = len(self.session.prints) + 1
         relative = f"evidencias/{index:03d}.png"
         self.capture_job = spawn("flameshot", "full", "--region", options[selected][0], "--raw")
+        self.update_recording_controls()
         self.capture_job.communicate_async(None, None, self.capture_finished,
                                            (relative, self.block, elapsed, selected))
 
     def capture_finished(self, process, result, metadata):
         self.capture_job = None
+        self.update_recording_controls()
         relative, block, elapsed, monitor = metadata
 
         def save():
@@ -432,6 +530,7 @@ class App(Gtk.Application):
 
         if self.perform(save) and self.started is not None and not self.stopping:
             self.set_status(f"Gravando · print {Path(relative).stem} salvo")
+        self.process_paused_blocks()
 
 
 if __name__ == "__main__":
