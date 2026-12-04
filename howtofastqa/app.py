@@ -63,6 +63,8 @@ class App(Gtk.Application):
         self.resume_after_transcription = False
         self.block = None
         self.started = None
+        self.stopped_elapsed = 0
+        self.clock_source = None
         self.stopping = False
         self.window = None
         self.status = "Ocioso"
@@ -148,11 +150,37 @@ class App(Gtk.Application):
         if self.window:
             self.status_label.set_text(message)
             self.update_recording_controls()
+            self.update_recording_clock()
 
     def update_recording_controls(self):
         if self.window:
             self.play_button.set_sensitive(not (self.recorder or self.capture_job or self.resume_after_transcription))
             self.pause_button.set_sensitive(bool(self.recorder and not self.stopping))
+            self.capture_button.set_sensitive(
+                self.started is not None and not self.stopping and not self.capture_job
+            )
+
+    def recording_elapsed(self):
+        if self.started is not None and not self.stopping:
+            return max(0, time.monotonic() - self.started)
+        if self.stopping:
+            return self.stopped_elapsed
+        if self.session and self.session.blocks:
+            return self.session.blocks[-1].get("duration", 0)
+        return 0
+
+    def update_recording_clock(self):
+        if self.window:
+            minutes, seconds = divmod(int(self.recording_elapsed()), 60)
+            hours, minutes = divmod(minutes, 60)
+            clock = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            self.clock_label.set_text(f"Tempo de gravação · {clock}")
+        return GLib.SOURCE_CONTINUE
+
+    def stop_recording_clock(self):
+        if self.clock_source is not None:
+            GLib.source_remove(self.clock_source)
+            self.clock_source = None
 
     def feedback(self, message, error=False, notify=False):
         if self.window and self.window.get_visible():
@@ -340,8 +368,12 @@ class App(Gtk.Application):
         self.window.connect("delete-event", lambda window, _: window.hide_on_delete())
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, border_width=20)
         self.window.add(box)
-        self.status_label = Gtk.Label(label=self.status, xalign=0)
-        box.pack_start(self.status_label, False, False, 0)
+        self.status_label = Gtk.Label(label=self.status, xalign=0, wrap=True, max_width_chars=31)
+        header = Gtk.Box(spacing=12)
+        header.pack_start(self.status_label, True, True, 0)
+        self.clock_label = Gtk.Label(xalign=1)
+        header.pack_start(self.clock_label, False, False, 0)
+        box.pack_start(header, False, False, 0)
 
         self.title_entry = Gtk.Entry(placeholder_text="Nome da sessão")
         box.pack_start(self.title_entry, False, False, 0)
@@ -350,6 +382,9 @@ class App(Gtk.Application):
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True, spacing=8)
         self.play_button = self.add_button(controls, "Gravar", self.start_recording, icon="media-playback-start-symbolic")
         self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
+        self.capture_button = self.add_button(
+            controls, "Tirar print", lambda: self.capture(hide_window=True), icon="camera-photo-symbolic"
+        )
         box.pack_start(controls, False, False, 0)
         self.add_button(box, "Tentar transcrição pendente", self.transcribe)
         self.add_button(box, "Retranscrever bloco", self.retranscribe)
@@ -361,6 +396,7 @@ class App(Gtk.Application):
         self.feedback_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
         box.pack_start(self.feedback_label, False, False, 0)
         self.update_recording_controls()
+        self.update_recording_clock()
 
     def add_button(self, box, label, action, *, icon=None):
         button = Gtk.Button(label=label)
@@ -519,7 +555,9 @@ class App(Gtk.Application):
 
     def pause_recording(self):
         if self.recorder and not self.stopping:
+            self.stopped_elapsed = self.recording_elapsed()
             self.stopping = True
+            self.stop_recording_clock()
             self.recorder.send_signal(signal.SIGINT)
             self.set_status("Fechando áudio…")
 
@@ -567,6 +605,7 @@ class App(Gtk.Application):
         if size > 128:
             self.started = time.monotonic() - (size - 44) / 32000
             self.set_status("Gravando")
+            self.clock_source = GLib.timeout_add(200, self.update_recording_clock)
             return GLib.SOURCE_REMOVE
         if time.monotonic() > deadline:
             self.feedback("O microfone não entregou amostras. Confira a entrada de áudio.", error=True)
@@ -577,6 +616,7 @@ class App(Gtk.Application):
     def recording_finished(self, process, result, path):
         requested = self.stopping
         ready = self.started is not None
+        self.stop_recording_clock()
         self.recorder = None
         self.started = None
         self.stopping = False
@@ -601,7 +641,7 @@ class App(Gtk.Application):
             self.feedback(error.strip() or "Confira a entrada de áudio.", error=True)
         self.process_paused_blocks()
 
-    def capture(self):
+    def capture(self, *, hide_window=False):
         if self.started is None or self.stopping:
             raise ValueError("Inicie um bloco de áudio antes de salvar o print.")
         if self.capture_job:
@@ -614,18 +654,29 @@ class App(Gtk.Application):
             selected = next((name for name, (_, primary) in options.items() if primary), None)
         if selected not in options:
             raise ValueError("Monitor indisponível. Selecione um monitor nas preferências.")
-        elapsed = round(time.monotonic() - self.started, 3)
+        elapsed = round(self.recording_elapsed(), 3)
         index = len(self.session.prints) + 1
         relative = f"evidencias/{index:03d}.png"
-        self.capture_job = spawn("flameshot", "full", "--region", options[selected][0], "--raw")
+        window = self.window if hide_window and self.window and self.window.get_visible() else None
+        if window:
+            window.hide()
+            window.get_display().sync()
+        try:
+            self.capture_job = spawn("flameshot", "full", "--region", options[selected][0], "--raw")
+        except GLib.Error:
+            if window:
+                window.show()
+            raise
         self.update_recording_controls()
         self.capture_job.communicate_async(None, None, self.capture_finished,
-                                           (relative, self.block, elapsed, selected))
+                                           (relative, self.block, elapsed, selected, window))
 
     def capture_finished(self, process, result, metadata):
         self.capture_job = None
         self.update_recording_controls()
-        relative, block, elapsed, monitor = metadata
+        relative, block, elapsed, monitor, window = metadata
+        if window:
+            window.show()
 
         def save():
             _, output, errors = process.communicate_finish(result)
