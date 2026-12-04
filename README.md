@@ -25,9 +25,9 @@ To set the suggested shortcuts during installation, run `/usr/bin/python3 instal
 ## Record a QA session
 
 1. Enter a session name and click **Nova sessão** (New session).
-2. Click **Gravar** (Record) and wait for **Gravando** (Recording).
-3. Use the screenshot shortcut to capture a PNG from the selected monitor.
-4. Click **Pausar** (Pause) to close the WAV file and start transcription. Click **Gravar** again to continue in the same session.
+2. Click **Gravar** (Record) and wait for **Gravando** (Recording). The **Tempo de gravação** (Recording time) display shows the current block's elapsed time in `HH:MM:SS`.
+3. While recording, click **Tirar print** (Take screenshot) beside the recording controls or use the shortcut to capture a PNG from the selected monitor. The button temporarily hides the app window so it stays out of the screenshot. The report records the screenshot's time within the audio block.
+4. Click **Pausar** (Pause) to close the WAV file and start transcription. The timer shows the duration of the saved block. Click **Gravar** again to start a new block and reset the timer.
 
 Each session has its own folder under `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`. Use **Abrir pasta da sessão** (Open session folder) to find its WAV files, screenshots, and report.
 
