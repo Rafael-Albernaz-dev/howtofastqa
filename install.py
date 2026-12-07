@@ -121,8 +121,10 @@ def main():
     for path in (root / "howtofastqa").glob("*.py"):
         atomic_write(code / path.name, path.read_bytes())
     icon = code / "howtofastqa.svg"
-    atomic_write(icon, (root / "howtofastqa" / icon.name).read_bytes())
-    icon.chmod(0o644)
+    for asset in (root / "howtofastqa").glob("howtofastqa*.svg"):
+        destination = code / asset.name
+        atomic_write(destination, asset.read_bytes())
+        destination.chmod(0o644)
     target = shlex.quote(str(code / "app.py"))
     atomic_write(launcher, f'#!/bin/sh\nexec /usr/bin/python3 {target} "$@"\n'.encode())
     launcher.chmod(0o755)

@@ -28,3 +28,15 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(detected["DP-0"], ("1920x1080+0+0", True))
         self.assertEqual(detected["DVI-D-0"], ("563x2304-563+0", False))
+
+    def test_displayport_uses_the_connector_even_when_dvi_is_primary(self):
+        detected = session.monitors(
+            "Monitors: 2\n 0: +*DVI-D-0 900/408x1440/255+0+0 DVI-D-0\n"
+            " 1: +QA 1920/560x1080/300+900+360 DP-0\n"
+        )
+        self.assertEqual(session.displayport_monitor(detected), "DP-0")
+        self.assertEqual(detected["DP-0"][0], "1920x1080+900+360")
+        with self.assertRaisesRegex(ValueError, "Nenhum monitor DisplayPort"):
+            session.displayport_monitor({"DVI-D-0": detected["DVI-D-0"]})
+        with self.assertRaisesRegex(ValueError, "mais de um DisplayPort"):
+            session.displayport_monitor({**detected, "DP-1": ("1920x1080+0+0", False)})

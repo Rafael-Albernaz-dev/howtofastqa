@@ -12,7 +12,13 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 MEDIA = "org.gnome.settings-daemon.plugins.media-keys"
 CUSTOM = f"{MEDIA}.custom-keybinding"
 PREFIX = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/howtofastqa-"
-ACTIONS = {"toggle": "Iniciar ou parar áudio", "capture": "Salvar print"}
+ACTIONS = {
+    "toggle": "Iniciar ou parar áudio",
+    "capture": "Salvar print",
+    "region": "Selecionar região",
+    "window": "Capturar janela ativa",
+    "finding": "Marcar achado",
+}
 MODIFIERS = {
     Gdk.KEY_Control_L: Gdk.ModifierType.CONTROL_MASK,
     Gdk.KEY_Control_R: Gdk.ModifierType.CONTROL_MASK,

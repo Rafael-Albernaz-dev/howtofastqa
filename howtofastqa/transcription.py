@@ -21,7 +21,7 @@ COMPLETED = "conversation.item.input_audio_transcription.completed"
 FAILED = "conversation.item.input_audio_transcription.failed"
 
 
-def parse_events(events, duration, on_progress=None):
+def parse_events(events, duration, on_progress=None, *, allow_silence=False):
     starts = {}
     ends = {}
     segments = []
@@ -53,17 +53,64 @@ def parse_events(events, duration, on_progress=None):
         raise ValueError("O Qwen retornou uma transcrição em formato inválido.") from None
     if starts or ends:
         raise ValueError("O Qwen não concluiu todos os trechos.")
-    if not segments:
+    if not segments and not allow_silence:
         raise ValueError("Nenhuma fala reconhecida. Confira o WAV e o microfone.")
     return sorted(segments, key=lambda segment: segment["start"])
 
 
-def read_events(stream, duration, on_progress):
+def read_events(stream, duration, on_progress, allow_silence):
     with stream:
-        return parse_events(stream, duration, on_progress)
+        return parse_events(stream, duration, on_progress, allow_silence=allow_silence)
 
 
-def transcribe(path, output, vocabulary, on_progress=None):
+def transcribe_frames(audio, command, start, end, on_progress, allow_silence):
+    duration = (end - start) / RATE
+    audio.setpos(start)
+    with TemporaryFile() as errors, ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+    ) as process:
+        try:
+            events = reader.submit(read_events, process.stdout, duration, on_progress, allow_silence)
+            frames_left = end - start
+            while frames_left:
+                frames = min(RATE * 4, frames_left)
+                pcm = audio.readframes(frames)
+                if len(pcm) != frames * 2:
+                    raise ValueError("O bloco não possui áudio PCM completo.")
+                process.stdin.write(pcm)
+                frames_left -= frames
+            process.stdin.close()
+            process.wait()
+        except BrokenPipeError:
+            process.wait()
+        finally:
+            if process.poll() is None:
+                process.kill()
+        if process.returncode:
+            errors.seek(0)
+            details = errors.read().decode("utf-8", errors="replace").strip().splitlines()
+            reason = next((line for line in reversed(details) if line.startswith("speech:")), "")
+            raise ValueError(f"Falha no motor local Qwen (código {process.returncode}). {reason}".strip())
+        return events.result()
+
+
+def audio_ranges(total, findings):
+    position = 0
+    for finding, start, end in findings:
+        first, last = round(start * RATE), min(total, round(end * RATE))
+        if not position <= first <= last:
+            raise ValueError("Os intervalos dos achados no áudio são inválidos.")
+        if first == last:
+            continue
+        if position < first:
+            yield position, first, None
+        yield first, last, finding
+        position = last
+    if position < total:
+        yield position, total, None
+
+
+def transcribe(path, output, vocabulary, on_progress=None, *, findings=()):
     speech = QWEN / "speech"
     model = QWEN / "qwen3-asr-0.6b-q5_k.gguf"
     vad = QWEN / "silero-vad.gguf"
@@ -75,39 +122,29 @@ def transcribe(path, output, vocabulary, on_progress=None):
         "--vad", vad, "--format", "json", "-",
     ]
 
-    with wave.open(str(path), "rb") as audio, TemporaryFile() as errors:
+    segments = []
+    with wave.open(str(path), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, RATE):
             raise ValueError("Formato esperado: WAV PCM mono, 16 bits, 16 kHz.")
-        duration = audio.getnframes() / RATE
-        with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-        ) as process:
-            try:
-                events = reader.submit(read_events, process.stdout, duration, on_progress)
-                frames_left = audio.getnframes()
-                while frames_left:
-                    frames = min(RATE * 4, frames_left)
-                    pcm = audio.readframes(frames)
-                    if len(pcm) != frames * 2:
-                        raise ValueError("O bloco não possui áudio PCM completo.")
-                    process.stdin.write(pcm)
-                    frames_left -= frames
-                process.stdin.close()
-                process.wait()
-            except BrokenPipeError:
-                process.wait()
-            finally:
-                if process.poll() is None:
-                    process.kill()
-            if process.returncode:
-                errors.seek(0)
-                details = errors.read().decode("utf-8", errors="replace").strip().splitlines()
-                reason = next((line for line in reversed(details) if line.startswith("speech:")), "")
-                raise ValueError(f"Falha no motor local Qwen (código {process.returncode}). {reason}".strip())
-            segments = events.result()
-        for segment in segments:
-            segment["text"] = format_terms(segment["text"], vocabulary)
-        write_json(output, segments)
+        total = audio.getnframes()
+        for start, end, finding in audio_ranges(total, findings):
+            def range_progress(percent):
+                on_progress(min(99, int((start * 100 + (end - start) * percent) / total)))
+
+            parts = transcribe_frames(audio, command, start, end, range_progress if on_progress else None,
+                                      allow_silence=bool(findings))
+            for part in parts:
+                part["start"] += start / RATE
+                part["end"] += start / RATE
+                part["text"] = format_terms(part["text"], vocabulary)
+                if finding is not None:
+                    part["finding"] = finding
+            segments.extend(parts)
+            if findings and on_progress:
+                range_progress(100)
+    if not segments:
+        raise ValueError("Nenhuma fala reconhecida. Confira o WAV e o microfone.")
+    write_json(output, segments)
 
 
 def main():
@@ -115,6 +152,7 @@ def main():
     parser.add_argument("audio", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--progress-file", type=Path)
+    parser.add_argument("--finding", nargs=3, action="append", metavar=("ID", "INÍCIO", "FIM"), default=[])
     args = parser.parse_args()
 
     def cancel(*_):
@@ -127,8 +165,9 @@ def main():
         def publish_progress(percent):
             atomic_write(args.progress_file, str(percent).encode("ascii"))
 
+        findings = [(int(finding), float(start), float(end)) for finding, start, end in args.finding]
         transcribe(args.audio, args.output, config.get("transcription_vocabulary", []),
-                   publish_progress if args.progress_file else None)
+                   publish_progress if args.progress_file else None, findings=findings)
     except (OSError, EOFError, wave.Error, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1

@@ -92,6 +92,26 @@ class TranscriptionTest(unittest.TestCase):
             transcription.transcribe(self.wav, self.output, [], progress.append)
         self.assertEqual(progress, [37, 99])
 
+    def test_finding_boundaries_are_passed_to_qwen_as_separate_pcm_ranges(self):
+        events = [
+            {"type": transcription.STARTED, "item_id": "item", "audio_start_ms": 0},
+            {"type": transcription.STOPPED, "item_id": "item", "audio_end_ms": 4000},
+            {"type": transcription.COMPLETED, "item_id": "item", "transcript": "Descrição."},
+        ]
+        with self.setup_engine("\n".join(json.dumps(event) for event in events)):
+            binary = self.root / "speech"
+            binary.write_text(binary.read_text().replace(
+                "assert len(sys.stdin.buffer.read()) == 256000",
+                "size = len(sys.stdin.buffer.read())\n"
+                "assert size in (64000, 128000)\n"
+                "if size == 64000: sys.exit(0)",
+            ))
+            transcription.transcribe(self.wav, self.output, [], findings=[(7, 2, 6)])
+
+        self.assertEqual(json.loads(self.output.read_text()), [
+            {"start": 2, "end": 6, "text": "Descrição.", "finding": 7},
+        ])
+
     def test_semicolon_markdown_keeps_phrases_and_deduplicates(self):
         glossary = "# Glossário\n\n- `PPPoE`; **Device Settings**; VLAN\n1. pppoe\nC++; Wi-Fi\n"
         self.assertEqual(parse_glossary(glossary), ["PPPoE", "Device Settings", "VLAN", "C++", "Wi-Fi"])

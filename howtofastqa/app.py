@@ -5,26 +5,32 @@ import json
 import os
 import re
 import signal
+import struct
 import sys
 import time
 import wave
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk, Pango
 
+import capture_ui
+import qa_dialogs
 import report
 import shortcuts
 from glossary import parse_glossary
-from session import CONFIG, DATA, Session, atomic_write, monitors, read_json, write_json
+from session import CONFIG, DATA, Session, atomic_write, displayport_monitor, monitors, read_json, write_json
 
 APP_ID = "io.github.howtofastqa.HowToFastQA"
 ICON_PATH = Path(__file__).with_name("howtofastqa.svg").resolve()
+FINDING_ICON = ICON_PATH.with_name("howtofastqa-finding.svg")
 FLAGS = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
 
 
@@ -43,9 +49,7 @@ def monitor_options():
 def window_overlaps_capture(window, geometry):
     if not window or not window.get_mapped():
         return False
-    width, height, left, top = map(int, re.fullmatch(
-        r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", geometry
-    ).groups())
+    width, height, left, top = capture_ui.geometry_values(geometry)
     frame = window.get_window().get_frame_extents()
     scale = window.get_scale_factor()
     return (
@@ -84,6 +88,7 @@ class App(Gtk.Application):
         self.transcribe_on_pause = False
         self.resume_after_transcription = False
         self.block = None
+        self.active_finding = None
         self.started = None
         self.stopped_elapsed = 0
         self.clock_source = None
@@ -117,6 +122,8 @@ class App(Gtk.Application):
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _, action=callback: self.perform(action))
             menu.append(item)
+            if callback == self.mark_finding:
+                self.finding_item = item
         menu.show_all()
         self.indicator.set_menu(menu)
         self.set_status(self.status)
@@ -127,6 +134,9 @@ class App(Gtk.Application):
             ("Configurar", self.show_window),
             ("Iniciar ou parar áudio", self.toggle),
             ("Salvar print", self.capture),
+            ("Selecionar região", self.capture_region),
+            ("Capturar janela ativa", self.capture_window),
+            ("Marcar achado", self.mark_finding),
             ("Tentar transcrição pendente", self.transcribe),
             ("Retranscrever bloco", self.retranscribe),
             ("Abrir Markdown", self.open_report),
@@ -146,7 +156,12 @@ class App(Gtk.Application):
     def do_command_line(self, command):
         parser = argparse.ArgumentParser(prog="howtofastqa", add_help=False)
         group = parser.add_mutually_exclusive_group()
-        for name in ("background", "toggle", "capture", "transcribe", "quit"):
+        actions = {
+            "toggle": self.toggle, "capture": self.capture, "region": self.capture_region,
+            "window": self.capture_window, "finding": self.mark_finding,
+            "transcribe": self.transcribe, "quit": self.request_exit,
+        }
+        for name in ("background", *actions):
             group.add_argument(f"--{name}", action="store_true")
         try:
             args = parser.parse_args(command.get_arguments()[1:])
@@ -154,22 +169,19 @@ class App(Gtk.Application):
             return error.code
         if args.background:
             return 0
-        action = self.show_window
-        if args.toggle:
-            action = self.toggle
-        if args.capture:
-            action = self.capture
-        if args.transcribe:
-            action = self.transcribe
-        if args.quit:
-            action = self.request_exit
+        action = next((action for name, action in actions.items() if getattr(args, name)), self.show_window)
         return int(not self.perform(action))
 
     def set_status(self, message):
         self.status = message
         self.status_item.set_label(message)
         self.indicator.set_title(f"HowToFastQA · {message}")
-        self.indicator.set_label("● REC" if self.started is not None else "", "")
+        finding = self.active_finding
+        self.indicator.set_icon_full(str(FINDING_ICON if finding else ICON_PATH), "HowToFastQA")
+        label = f"● Achado {finding:03d}" if finding else "● REC" if self.started is not None else ""
+        self.indicator.set_label(label, "")
+        self.finding_item.set_label("Encerrar achado" if finding else "Marcar achado")
+        self.finding_item.set_sensitive(self.started is not None and not self.stopping)
         if self.window:
             self.status_label.set_text(message)
             self.update_recording_controls()
@@ -182,6 +194,8 @@ class App(Gtk.Application):
             self.capture_button.set_sensitive(
                 self.started is not None and not self.stopping and not self.capture_pending
             )
+            self.finding_button.set_label("Encerrar achado" if self.active_finding else "Marcar achado")
+            self.finding_button.set_sensitive(self.started is not None and not self.stopping)
 
     def recording_elapsed(self):
         if self.started is not None and not self.stopping:
@@ -228,7 +242,7 @@ class App(Gtk.Application):
         title = self.title_entry.get_text().strip()
         if not title:
             raise ValueError("Informe o nome da sessão.")
-        self.select_session(Session.create(title))
+        self.select_session(Session.create(title, self.config.get("last_environment")))
 
     def select_session(self, session):
         self.session = session
@@ -237,6 +251,7 @@ class App(Gtk.Application):
         config = {**self.config, "last_session": session.root.name}
         write_json(CONFIG, config)
         self.config = config
+        self.load_steps()
         self.set_status(f"Sessão · {session.title}")
 
     def reopen_session(self):
@@ -260,22 +275,141 @@ class App(Gtk.Application):
                 raise ValueError("Selecione uma pasta de sessão do HowToFastQA.")
             self.select_session(Session.load(folder))
 
-    def export_report(self):
+    def report_session(self):
         if not self.session:
             raise ValueError("Nenhuma sessão selecionada.")
         if self.recorder or self.capture_pending:
             raise ValueError("Encerre a coleta antes de exportar o Markdown.")
-        return report.export(self.session)
+        return self.session
+
+    def export_report(self):
+        return report.export(self.report_session())
 
     def open_report(self):
         Gio.AppInfo.launch_default_for_uri(self.export_report().as_uri(), None)
 
     def copy_report(self):
-        text = self.export_report().read_text(encoding="utf-8")
+        text = report.render(self.report_session(), include_path=True)
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
         clipboard.store()
         self.feedback("Markdown copiado para a área de transferência.", notify=True)
+
+    def edit_environment(self):
+        session = self.require_session()
+        values = qa_dialogs.environment(self.window, session.metadata.get("environment", {}))
+        if values is not None:
+            self.ensure_session(session)
+            session.save_metadata(environment=values)
+            self.save_preference("last_environment", values)
+            self.update_report_if_idle()
+
+    def require_session(self):
+        if self.session is None:
+            raise ValueError("Crie ou reabra uma sessão de QA.")
+        return self.session
+
+    def ensure_session(self, session):
+        if self.session is not session:
+            raise ValueError("A sessão mudou. Abra novamente a ação.")
+
+    def update_report_if_idle(self):
+        if not (self.recorder or self.capture_pending):
+            report.export(self.session)
+
+    def import_checklist(self):
+        session = self.require_session()
+        steps = qa_dialogs.load_checklist(self.window)
+        if not steps:
+            return
+        self.ensure_session(session)
+        existing = {(step["number"], step["text"]) for step in session.steps}
+        additions = [dict(step, id=uuid4().hex) for step in steps if (step["number"], step["text"]) not in existing]
+        if not additions:
+            self.feedback("Esses passos já estão na sessão.")
+            return
+        session.save_metadata(steps=[*session.steps, *additions])
+        session.note("step_selected", step=additions[0]["id"])
+        self.load_steps()
+        self.update_report_if_idle()
+        self.feedback(f"{len(additions)} passos adicionados.")
+
+    def load_steps(self):
+        if not self.window:
+            return
+        self.steps_combo.handler_block(self.step_handler)
+        try:
+            self.steps_combo.remove_all()
+            if not self.session or not self.session.steps:
+                self.step_controls.hide()
+                return
+            for step in self.session.steps:
+                state = self.session.step_results.get(step["id"], {}).get("status", "PENDENTE")
+                self.steps_combo.append(step["id"], f"{step['number']} · {state} · {step['text']}")
+            self.steps_combo.set_active(0)
+            if self.session.active_step:
+                if not self.steps_combo.set_active_id(self.session.active_step):
+                    self.steps_combo.set_active(0)
+            self.step_controls.show()
+        finally:
+            self.steps_combo.handler_unblock(self.step_handler)
+
+    def select_step(self, combo):
+        step = combo.get_active_id()
+        if step and self.session.active_step != step:
+            self.session.note("step_selected", step=step)
+
+    def step_result(self, status):
+        session = self.require_session()
+        step = self.steps_combo.get_active_id()
+        if not step:
+            raise ValueError("Importe um roteiro e selecione um passo.")
+        context = {}
+        if self.started is not None and not self.stopping:
+            context = {"block": self.block, "offset": round(self.recording_elapsed(), 3)}
+        session.note("step_result", step=step, status=status, **context)
+        self.load_steps()
+        self.update_report_if_idle()
+        self.feedback(f"Resultado marcado · {status}")
+
+    def link_step_print(self):
+        session = self.require_session()
+        step = self.steps_combo.get_active_id()
+        if not step:
+            raise ValueError("Selecione o passo que receberá o print.")
+        file = qa_dialogs.link_print(self.window, session, step)
+        if file:
+            self.ensure_session(session)
+            session.note("print_step", step=step, file=file)
+            self.update_report_if_idle()
+            self.feedback("Print vinculado ao passo.")
+
+    def mark_finding(self):
+        if self.started is None or self.stopping:
+            raise ValueError("Inicie a gravação antes de marcar um achado.")
+        offset = round(self.recording_elapsed(), 3)
+        if self.active_finding is not None:
+            self.session.note("finding_ended", id=self.active_finding, offset=offset)
+            self.active_finding = None
+            self.set_status("Gravando")
+            return
+        number = max(self.session.findings, default=0) + 1
+        self.session.note("finding_marked", id=number, block=self.block,
+                          offset=offset, step=self.session.active_step, describing=True)
+        self.active_finding = number
+        self.set_status(f"Descrevendo achado {number:03d}")
+
+    def review_findings(self):
+        session = self.require_session()
+        values = qa_dialogs.review_finding(self.window, session)
+        if values:
+            self.ensure_session(session)
+            session.note("finding_reviewed", **values)
+            self.update_report_if_idle()
+            self.feedback("Achado atualizado.")
+
+    def review_terms(self):
+        qa_dialogs.review_terms(self.window, self.report_session())
 
     def pending_block(self):
         return next(
@@ -335,11 +469,15 @@ class App(Gtk.Application):
         try:
             script = Path(__file__).with_name("transcription.py")
             output = report.transcript_path(self.session, block)
+            finding_args = [
+                value for finding, start, end in self.session.finding_ranges(block)
+                for value in ("--finding", finding, start, end)
+            ]
             self.progress_directory = TemporaryDirectory(prefix="howtofastqa-progress-")
             progress_file = Path(self.progress_directory.name) / "percent"
             self.transcription_job = spawn(
                 "nice", "-n", "10", sys.executable, script, self.session.root / block["file"], output,
-                "--progress-file", progress_file
+                "--progress-file", progress_file, *finding_args,
             )
         except (OSError, ValueError, GLib.Error) as error:
             self.stop_progress_monitor()
@@ -456,7 +594,7 @@ class App(Gtk.Application):
         self.play_button = self.add_button(controls, "Gravar", self.start_recording, icon="media-playback-start-symbolic")
         self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
         self.capture_button = self.add_button(
-            controls, "Tirar print", lambda: self.capture(from_window=True), icon="camera-photo-symbolic"
+            controls, "Tirar print", self.capture, icon="camera-photo-symbolic"
         )
         box.pack_start(controls, False, False, 0)
         self.add_button(box, "Tentar transcrição pendente", self.transcribe)
@@ -466,7 +604,11 @@ class App(Gtk.Application):
         self.add_button(report_actions, "Copiar Markdown", self.copy_report, icon="edit-copy-symbolic")
         box.pack_start(report_actions, False, False, 0)
         self.add_button(box, "Abrir pasta da sessão", self.open_session)
-        self.add_button(box, "Glossário da transcrição", self.edit_vocabulary)
+        vocabulary = Gtk.Box(homogeneous=True, spacing=8)
+        self.add_button(vocabulary, "Glossário da transcrição", self.edit_vocabulary)
+        self.add_button(vocabulary, "Revisar termos", self.review_terms)
+        box.pack_start(vocabulary, False, False, 0)
+        self.build_qa_controls(box)
         self.build_preferences(box)
 
         self.feedback_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
@@ -474,6 +616,31 @@ class App(Gtk.Application):
         self.update_recording_controls()
         self.update_recording_clock()
         self.show_transcription_progress(self.transcription_percent)
+        self.load_steps()
+
+    def build_qa_controls(self, box):
+        evidence = Gtk.Box(homogeneous=True, spacing=8)
+        self.add_button(evidence, "Selecionar região", self.capture_region)
+        self.finding_button = self.add_button(evidence, "Marcar achado", self.mark_finding)
+        box.pack_start(evidence, False, False, 0)
+        tools = Gtk.Expander(label="Roteiro, ambiente e achados")
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=6)
+        tools.add(panel)
+        self.add_button(panel, "Ambiente da sessão", self.edit_environment)
+        self.add_button(panel, "Importar roteiro", self.import_checklist)
+        self.add_button(panel, "Vincular print ao passo", self.link_step_print)
+        self.add_button(panel, "Revisar achados", self.review_findings)
+        box.pack_start(tools, False, False, 0)
+        self.step_controls = Gtk.Box(spacing=6, no_show_all=True)
+        self.steps_combo = Gtk.ComboBoxText()
+        self.steps_combo.get_cells()[0].props.ellipsize = Pango.EllipsizeMode.END
+        self.step_controls.pack_start(self.steps_combo, True, True, 0)
+        self.step_handler = self.steps_combo.connect("changed", lambda combo: self.perform(lambda: self.select_step(combo)))
+        self.add_button(self.step_controls, "PASS", lambda: self.step_result("PASS"))
+        self.add_button(self.step_controls, "FALHOU", lambda: self.step_result("FALHOU"))
+        box.pack_start(self.step_controls, False, False, 0)
+        for child in self.step_controls.get_children():
+            child.show()
 
     def add_button(self, box, label, action, *, icon=None):
         button = Gtk.Button(label=label)
@@ -549,21 +716,11 @@ class App(Gtk.Application):
         settings.add(preferences)
         box.pack_start(settings, False, False, 0)
 
-        monitor = Gtk.ComboBoxText()
-        monitor.append("", "Monitor principal")
         try:
-            for name in monitor_options():
-                monitor.append(name, name)
-        except (GLib.Error, ValueError):
-            pass
-        selected = self.config.get("monitor", "")
-        if not monitor.set_active_id(selected):
-            monitor.append(selected, f"{selected} · indisponível")
-            monitor.set_active_id(selected)
-        monitor.connect("changed", lambda combo: self.perform(
-            lambda: self.save_preference("monitor", combo.get_active_id())
-        ))
-        preferences.pack_start(monitor, False, False, 0)
+            monitor_status = f"Monitor de captura · {displayport_monitor(monitor_options())}"
+        except (GLib.Error, ValueError) as error:
+            monitor_status = str(error)
+        preferences.pack_start(Gtk.Label(label=monitor_status, xalign=0, wrap=True), False, False, 0)
         microphone = Gtk.ComboBoxText()
         microphone.append("", "Carregando entradas de áudio…")
         microphone.set_active(0)
@@ -634,6 +791,7 @@ class App(Gtk.Application):
         if self.recorder and not self.stopping:
             self.stopped_elapsed = self.recording_elapsed()
             self.stopping = True
+            self.active_finding = None
             self.stop_recording_clock()
             self.recorder.send_signal(signal.SIGINT)
             self.set_status("Fechando áudio…")
@@ -651,7 +809,7 @@ class App(Gtk.Application):
                 self.update_recording_controls()
             return
         if self.session is None:
-            self.select_session(Session.create("Sessão de QA"))
+            self.select_session(Session.create("Sessão de QA", self.config.get("last_environment")))
         self.show_transcription_progress(None)
         block = len(self.session.blocks) + 1
         relative = f"audio/bloco-{block:03d}.wav"
@@ -681,7 +839,12 @@ class App(Gtk.Application):
         except FileNotFoundError:
             size = 0
         if size > 128:
-            self.started = time.monotonic() - (size - 44) / 32000
+            captured_duration = (size - 44) / 32000
+            self.started = time.monotonic() - captured_duration
+            wall_time = datetime.now().astimezone() - timedelta(seconds=captured_duration)
+            self.perform(lambda: self.session.note(
+                "block_audio_ready", id=self.block, started_at=wall_time.isoformat(timespec="milliseconds")
+            ))
             self.set_status("Gravando")
             self.clock_source = GLib.timeout_add(200, self.update_recording_clock)
             return GLib.SOURCE_REMOVE
@@ -698,6 +861,7 @@ class App(Gtk.Application):
         self.recorder = None
         self.started = None
         self.stopping = False
+        self.active_finding = None
         try:
             _, _, error = process.communicate_utf8_finish(result)
             with wave.open(str(path), "rb") as audio:
@@ -711,7 +875,7 @@ class App(Gtk.Application):
         complete = requested and ready and duration > 0 and expected_exit
         self.perform(lambda: self.session.note(
             "block_stopped", id=self.block, status="ready" if complete else "incomplete",
-            duration=round(duration, 3),
+            duration=duration,
         ))
         self.set_status("Pausado" if complete else "Bloco incompleto")
         self.transcribe_on_pause = complete
@@ -719,74 +883,114 @@ class App(Gtk.Application):
             self.feedback(error.strip() or "Confira a entrada de áudio.", error=True)
         self.process_paused_blocks()
 
-    def capture(self, *, from_window=False):
+    def capture(self):
+        self.capture_evidence("monitor")
+
+    def capture_region(self):
+        self.capture_evidence("region")
+
+    def capture_window(self):
+        self.capture_evidence("window")
+
+    def capture_evidence(self, mode):
         if self.started is None or self.stopping:
             raise ValueError("Inicie um bloco de áudio antes de salvar o print.")
         if self.capture_pending:
             raise ValueError("Já existe um print em andamento.")
         if os.environ.get("XDG_SESSION_TYPE") != "x11":
             raise ValueError("A captura desta versão requer GNOME em X11.")
-        options = monitor_options()
-        selected = self.config.get("monitor")
-        if not selected:
-            selected = next((name for name, (_, primary) in options.items() if primary), None)
-        if selected not in options:
-            raise ValueError("Monitor indisponível. Selecione um monitor nas preferências.")
         elapsed = round(self.recording_elapsed(), 3)
         index = len(self.session.prints) + 1
-        relative = f"evidencias/{index:03d}.png"
+        options = monitor_options()
+        selected = displayport_monitor(options)
         geometry = options[selected][0]
+        if mode == "window":
+            geometry = capture_ui.intersect_geometry(geometry, self.active_window_geometry())
+        command = ("full", "--region", geometry, "--raw")
         self.capture_pending = True
         self.update_recording_controls()
         restore = None
-        if from_window and window_overlaps_capture(self.window, geometry):
+        if window_overlaps_capture(self.window, geometry):
             restore = (self.window, self.window.props.opacity)
             self.window.props.opacity = 0
-        metadata = (relative, self.block, elapsed, selected, restore)
+        metadata = dict(file=f"evidencias/{index:03d}.png", id=self.block, offset=elapsed,
+                        monitor=selected, mode=mode, step=self.session.active_step)
         if restore:
-            GLib.timeout_add(75, self.start_capture, geometry, metadata)
+            GLib.timeout_add(75, self.start_capture, command, metadata, restore, geometry)
         else:
-            self.start_capture(geometry, metadata)
+            self.start_capture(command, metadata, None, geometry)
 
-    def restore_capture_controls(self, restore):
-        self.capture_pending = False
+    def active_window_geometry(self):
+        def query(*args):
+            process = spawn(*args)
+            _, output, _ = process.communicate_utf8(None, None)
+            if not process.get_successful():
+                raise ValueError("A janela ativa não está disponível. Use Selecionar região.")
+            return output
+
+        xid = capture_ui.active_xid(query("xprop", "-root", "_NET_ACTIVE_WINDOW"))
+        if not xid or any(xid == capture_ui.xid_for(window) for window in Gtk.Window.list_toplevels()):
+            raise ValueError("Coloque a janela de QA em foco ou use Selecionar região.")
+        return capture_ui.window_geometry(query("xwininfo", "-id", hex(xid)), query("xwininfo", "-root"))
+
+    def start_capture(self, command, metadata, restore, geometry):
+        try:
+            process = spawn("flameshot", *command)
+        except (OSError, GLib.Error) as error:
+            self.end_capture(restore)
+            self.feedback(str(error), error=True)
+        else:
+            process.communicate_async(None, None, self.capture_finished, (metadata, restore, geometry))
+        return GLib.SOURCE_REMOVE
+
+    def end_capture(self, restore):
         if restore:
             window, opacity = restore
             window.props.opacity = opacity
+        self.capture_pending = False
         self.update_recording_controls()
+        self.process_paused_blocks()
 
-    def start_capture(self, geometry, metadata):
-        try:
-            process = spawn("flameshot", "full", "--region", geometry, "--raw")
-        except (OSError, GLib.Error) as error:
-            self.restore_capture_controls(metadata[-1])
-            self.feedback(str(error), error=True)
-            self.process_paused_blocks()
-        else:
-            process.communicate_async(None, None, self.capture_finished, metadata)
-        return GLib.SOURCE_REMOVE
-
-    def capture_finished(self, process, result, metadata):
-        relative, block, elapsed, monitor, restore = metadata
-        self.restore_capture_controls(restore)
+    def capture_finished(self, process, result, details):
+        metadata, restore, geometry = details
+        mode = metadata["mode"]
 
         def save():
             _, output, errors = process.communicate_finish(result)
             png = output.get_data()
-            if not process.get_successful() or not png.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise ValueError(errors.get_data().decode(errors="replace").strip() or "O Flameshot não retornou um PNG.")
+            error = errors.get_data().decode(errors="replace").strip()
+            if not process.get_successful() or len(png) < 24 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError(error or "O Flameshot não retornou um PNG.")
+            if struct.unpack(">II", png[16:24]) != capture_ui.geometry_values(geometry)[:2]:
+                raise ValueError("O tamanho do print diverge da área DisplayPort solicitada.")
+            if mode in ("region", "window"):
+                parent = self.window if self.window and self.window.get_mapped() else None
+                if mode == "region":
+                    png = capture_ui.review_png(parent, png, crop=True)
+                if png is not None:
+                    png = capture_ui.review_png(parent, png)
+                if png is None:
+                    self.feedback("Captura cancelada.")
+                    return
+            relative = metadata["file"]
             atomic_write(self.session.root / relative, png)
-            self.session.note("print_saved", file=relative, id=block, offset=elapsed, monitor=monitor)
+            self.session.note("print_saved", **metadata)
             self.feedback(f"Print salvo · {Path(relative).name}")
+            if self.started is not None and not self.stopping:
+                if self.active_finding is None:
+                    self.set_status(f"Gravando · print {Path(relative).stem} salvo")
 
-        if self.perform(save) and self.started is not None and not self.stopping:
-            self.set_status(f"Gravando · print {Path(relative).stem} salvo")
-        self.process_paused_blocks()
+        if restore:
+            restore[0].props.opacity = restore[1]
+        try:
+            self.perform(save)
+        finally:
+            self.end_capture(None)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
-        print("howtofastqa [--background | --toggle | --capture | --transcribe | --quit]")
+        print("howtofastqa [--background | --toggle | --capture | --region | --window | --finding | --transcribe | --quit]")
         raise SystemExit(0)
     os.umask(0o077)
     raise SystemExit(App().run(sys.argv))

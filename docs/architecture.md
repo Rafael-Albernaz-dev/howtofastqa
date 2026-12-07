@@ -1,8 +1,8 @@
 # Arquitetura
 
-A versão inicial atende Ubuntu GNOME em X11. O painel superior usa um indicador Ayatana, a janela usa GTK3 e o GNOME registra dois atalhos próprios via GSettings. `Gtk.Application` encaminha os comandos de uma segunda invocação para a instância primária via D-Bus. A entrada XDG inicia o indicador depois do login.
+O app atende Ubuntu GNOME em X11. O painel superior usa um indicador Ayatana, a janela usa GTK3 e o GNOME registra atalhos próprios via GSettings. `Gtk.Application` encaminha os comandos de uma segunda invocação para a instância primária via D-Bus. A entrada XDG inicia o indicador depois do login.
 
-O processo primário administra uma sessão de QA e no máximo uma gravação e uma captura em andamento. PipeWire grava áudio PCM mono a 16 kHz. Flameshot captura sob demanda o retângulo do monitor consultado via XRandR. O código recebe o PNG, salva no diretório da sessão e registra o identificador do bloco e o tempo monotônico relativo ao início estimado do áudio. Esta estimativa é obtida pela chegada das primeiras amostras no WAV. Mudanças no relógio de parede não alteram a posição relativa do print.
+O processo primário administra uma sessão de QA e no máximo uma gravação e uma captura em andamento. PipeWire grava áudio PCM mono a 16 kHz. O XRandR identifica o DisplayPort ativo e o Flameshot captura seu retângulo ou a parte da janela ativa visível nele. A seleção de região recorta a imagem do DisplayPort. Região e janela passam por uma revisão que pode aplicar máscaras opacas em memória antes de salvar o PNG. O instante de captura é relativo ao início estimado do áudio. Uma referência de relógio de parede coletada junto com o início permite renderizar horários absolutos sem depender do relógio no momento do print.
 
 ```mermaid
 flowchart LR
@@ -16,8 +16,10 @@ flowchart LR
   Qwen --> Report["Markdown com evidências"]
 ```
 
-Cada sessão tem `sessao.json`, `eventos.jsonl`, `audio/` e `evidencias/`. Os eventos incluem início e fim de bloco e confirmação de captura. Blocos interrompidos ficam incompletos. A escrita de cada PNG e dos arquivos derivados usa um arquivo temporário no mesmo diretório. O registro só vincula o PNG depois que ele foi publicado.
+Cada sessão tem `sessao.json`, `eventos.jsonl`, `audio/` e `evidencias/`. Os metadados podem conter ambiente, roteiro importado e variantes de vocabulário. Os eventos registram referências de tempo, capturas confirmadas, mudanças de resultado dos passos, achados e correções da transcrição. Blocos interrompidos ficam incompletos. A escrita de cada PNG e dos arquivos derivados usa um arquivo temporário no mesmo diretório. O registro só vincula o PNG depois que ele foi publicado.
 
 A transcrição usa o Qwen3-ASR 0.6B com detecção de idioma. Ao pausar, o controle fecha o WAV, aguarda o print em andamento e transcreve os blocos pendentes em outro processo. O speech.cpp executa o reconhecimento em CPU e usa o Silero VAD para detectar a posição dos trechos no WAV original. Após o reconhecimento, o glossário opcional normaliza grafias que correspondem a trechos do texto. Cada resultado atualiza o Markdown. Uma nova gravação interrompe o processo e mantém os WAVs pendentes para a próxima pausa. Os arquivos da sessão e os modelos ficam fora da árvore Git.
+
+O botão de achado marca o início e o fim da descrição dentro do bloco em gravação. Ao pausar com um achado ativo, a descrição vai até o fim do WAV. A transcrição processa separadamente os intervalos de descrição e de narração normal, mantém os tempos relativos ao WAV original e envia cada descrição para a seção do achado no Markdown.
 
 Referências [GNOME Settings Daemon](https://github.com/GNOME/gnome-settings-daemon), [Flameshot](https://github.com/flameshot-org/flameshot), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR), [speech.cpp](https://github.com/nyosegawa/speech.cpp) e [XDG Autostart](https://specifications.freedesktop.org/autostart/latest/).

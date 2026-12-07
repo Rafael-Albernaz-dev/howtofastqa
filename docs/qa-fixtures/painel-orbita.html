@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estação Órbita · Painel fictício de QA</title>
+<style>
+  :root { font: 16px system-ui, sans-serif; color: #15283a; background: #eff4f8; }
+  body { margin: 0 auto; max-width: 820px; padding: 32px 20px; }
+  h1 { margin-bottom: 4px; } p { line-height: 1.5; }
+  section { background: white; border: 1px solid #d5e0e9; padding: 18px; margin: 16px 0; border-radius: 10px; }
+  button { background: #155d73; color: white; font: inherit; padding: 9px 12px; border: 0; border-radius: 6px; cursor: pointer; }
+  output { display: block; margin-top: 12px; font-weight: 650; }
+  code { background: #fff0d3; padding: 4px 8px; }
+  pre { margin-bottom: 0; white-space: pre-wrap; }
+</style>
+<h1>Estação Órbita</h1>
+<p>Painel fictício de homologação. Os botões funcionam localmente e o relógio usa o fuso do computador.</p>
+<section aria-label="Conexão">
+  <button data-action="CHECK_CONNECTION">Verificar conexão</button>
+  <output id="connection">Aguardando verificação</output>
+</section>
+<section aria-label="Convite">
+  <p>Código fictício <code>ORBITA-DEMO-7X9</code></p>
+  <button data-action="VALIDATE_INVITE">Validar convite</button>
+  <output id="invite">Aguardando validação</output>
+</section>
+<section aria-label="Atualização">
+  <button data-action="REFRESH_STATUS">Atualizar painel</button>
+  <output id="refresh">Aguardando atualização</output>
+</section>
+<section aria-label="Log local">
+  <strong>Log fictício</strong>
+  <pre id="log" aria-live="polite">Nenhuma ação registrada.</pre>
+</section>
+<script>
+  const scenarios = {
+    CHECK_CONNECTION: ['connection', 'PPPoE conectado · VLAN 120', 'CONNECTED vlan=120'],
+    VALIDATE_INVITE: ['invite', 'Convite expirado', 'INVITE_EXPIRED'],
+    REFRESH_STATUS: ['refresh', 'Atualizado', 'REFRESHED']
+  };
+  const log = document.querySelector('#log');
+  let emptyLog = true;
+
+  function localTimestamp(date) {
+    const offset = -date.getTimezoneOffset();
+    const pad = value => String(value).padStart(2, '0');
+    const local = new Date(date.getTime() + offset * 60000).toISOString().slice(0, 19).replace('T', ' ');
+    const zone = (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+    return local + zone;
+  }
+
+  document.addEventListener('click', event => {
+    const action = event.target.dataset.action;
+    if (!action) return;
+    const [target, label, state] = scenarios[action];
+    document.getElementById(target).textContent = label;
+    const entry = localTimestamp(new Date()) + ' ' + action + ' ' + state;
+    log.textContent = emptyLog ? entry : log.textContent + '\n' + entry;
+    emptyLog = false;
+  });
+</script>
+</html>

@@ -17,6 +17,14 @@ def xdg_path(variable, fallback):
 DATA = xdg_path("XDG_DATA_HOME", ".local/share") / "howtofastqa"
 CONFIG = xdg_path("XDG_CONFIG_HOME", ".config") / "howtofastqa" / "config.json"
 QWEN = DATA / "qwen-asr"
+ENVIRONMENT_FIELDS = {
+    "product": "Produto e versão",
+    "component": "Componente e commit",
+    "environment": "Ambiente",
+    "machine": "Máquina ou papel",
+    "account": "Conta ou papel de teste",
+    "tunnel": "Túnel",
+}
 
 
 def atomic_write(path, content):
@@ -45,35 +53,74 @@ def now():
 
 def monitors(output):
     pattern = re.compile(
-        r"^\s*\d+:\s+([+*]*)(\S+)\s+(\d+)/\d+x(\d+)/\d+(\+\d+|-\d+)(\+\d+|-\d+)",
+        r"^\s*\d+:[ \t]+([+*]*)(\S+)[ \t]+(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)([^\n]*)",
         re.MULTILINE,
     )
     return {
-        name: (f"{width}x{height}{x}{y}", "*" in flags)
-        for flags, name, width, height, x, y in pattern.findall(output)
+        connector: (f"{width}x{height}{x}{y}", "*" in flags)
+        for flags, name, width, height, x, y, outputs in pattern.findall(output)
+        for connector in (outputs.split() or [name])
     }
 
 
+def displayport_monitor(options):
+    candidates = [name for name in options if re.fullmatch(r"(?:DP|DisplayPort)-\d+(?:-\d+)*", name, re.I)]
+    if len(candidates) == 1:
+        return candidates[0]
+    primary = [name for name in candidates if options[name][1]]
+    if len(primary) == 1:
+        return primary[0]
+    if candidates:
+        raise ValueError("Há mais de um DisplayPort ativo. Defina o monitor de QA como principal no GNOME.")
+    raise ValueError("Nenhum monitor DisplayPort ativo. Conecte ou habilite o monitor para tirar o print.")
+
+
 class Session:
-    def __init__(self, root, title):
+    def __init__(self, root, title, metadata=None):
         self.root = root
         self.title = title
+        self.metadata = dict(metadata or {})
         self.blocks = []
         self.prints = []
         self.errors = []
+        self.active_step = None
+        self.step_results = {}
+        self.print_steps = {}
+        self.findings = {}
+        self.corrections = {}
+
+    @property
+    def steps(self):
+        return self.metadata.get("steps", [])
+
+    def finding_ranges(self, block):
+        duration = block.get("duration", 0)
+        for finding in self.findings.values():
+            if not finding.get("describing") or finding["block"] != block["id"]:
+                continue
+            start = min(finding["offset"], duration)
+            end = min(finding.get("end_offset", duration), duration)
+            if start < end:
+                yield finding["id"], start, end
+
+    def save_metadata(self, **changes):
+        metadata = {"version": 1, "title": self.title, **self.metadata, **changes}
+        write_json(self.root / "sessao.json", metadata)
+        self.metadata = metadata
 
     @classmethod
-    def create(cls, title):
+    def create(cls, title, environment=None):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         root = DATA / "sessions" / f"{stamp}-{uuid4().hex[:6]}"
         root.mkdir(parents=True, mode=0o700)
         session = cls(root, title)
-        write_json(root / "sessao.json", {"version": 1, "title": title, "created_at": now()})
+        session.save_metadata(created_at=now(), environment=dict(environment or {}))
         return session
 
     @classmethod
     def load(cls, root):
-        session = cls(root, read_json(root / "sessao.json")["title"])
+        metadata = read_json(root / "sessao.json")
+        session = cls(root, metadata["title"], metadata)
         log = root / "eventos.jsonl"
         if not log.is_file():
             return session
@@ -94,6 +141,9 @@ class Session:
         kind = event["kind"]
         if kind == "block_started":
             self.blocks.append({**event, "status": "incomplete"})
+        elif kind == "block_audio_ready":
+            block = next(block for block in self.blocks if block["id"] == event["id"])
+            block["audio_started_at"] = event["started_at"]
         elif kind == "block_stopped":
             block = next(block for block in self.blocks if block["id"] == event["id"])
             block.update(status=event["status"], duration=event["duration"])
@@ -102,5 +152,26 @@ class Session:
             block["transcription_error"] = event.get("error")
         elif kind == "print_saved":
             self.prints.append(event)
+        elif kind == "step_selected":
+            self.active_step = event["step"]
+        elif kind == "step_result":
+            self.step_results[event["step"]] = event
+        elif kind == "print_step":
+            self.print_steps[event["file"]] = event["step"]
+        elif kind == "finding_marked":
+            self.findings[event["id"]] = dict(event)
+        elif kind == "finding_ended":
+            self.findings[event["id"]]["end_offset"] = event["offset"]
+        elif kind == "finding_reviewed":
+            self.findings[event["id"]].update(
+                expected=event["expected"], observed=event["observed"], print_file=event["print_file"]
+            )
+        elif kind == "transcript_correction":
+            edits = self.corrections.setdefault(event["id"], {})
+            key = (event["segment_start"], event["segment_end"], event["text"], event["start"], event["end"])
+            if event["replacement"] is None:
+                edits.pop(key, None)
+            else:
+                edits[key] = event["replacement"]
         elif kind == "error":
             self.errors.append(event["message"])
