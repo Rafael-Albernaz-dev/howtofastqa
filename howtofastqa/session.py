@@ -25,6 +25,7 @@ ENVIRONMENT_FIELDS = {
     "account": "Conta ou papel de teste",
     "tunnel": "Túnel",
 }
+FINDING_CATEGORIES = {"bug": "Bug", "adjustment": "Ajuste", "feature": "Feature"}
 
 
 def atomic_write(path, content):
@@ -75,6 +76,14 @@ def displayport_monitor(options):
     raise ValueError("Nenhum monitor DisplayPort ativo. Conecte ou habilite o monitor para tirar o print.")
 
 
+def finding_range(finding, duration):
+    if not finding.get("describing"):
+        return None
+    start = min(finding["offset"], duration)
+    end = min(finding.get("end_offset", duration), duration)
+    return (start, end) if start < end else None
+
+
 class Session:
     def __init__(self, root, title, metadata=None):
         self.root = root
@@ -96,12 +105,30 @@ class Session:
     def finding_ranges(self, block):
         duration = block.get("duration", 0)
         for finding in self.findings.values():
-            if not finding.get("describing") or finding["block"] != block["id"]:
-                continue
-            start = min(finding["offset"], duration)
-            end = min(finding.get("end_offset", duration), duration)
-            if start < end:
-                yield finding["id"], start, end
+            if finding.get("block") == block["id"]:
+                interval = finding_range(finding, duration)
+                if interval is not None:
+                    yield finding["id"], *interval
+
+    def recording_duration(self, live_block=None, live_duration=0):
+        return sum(
+            live_duration if block["id"] == live_block else block.get("duration", 0)
+            for block in self.blocks
+        )
+
+    def finding_durations(self, live_block=None, live_duration=0):
+        durations = {block["id"]: block.get("duration", 0) for block in self.blocks}
+        if live_block is not None:
+            durations[live_block] = live_duration
+        totals = dict.fromkeys(FINDING_CATEGORIES, 0)
+        for finding in self.findings.values():
+            category = finding.get("category")
+            if category in totals:
+                interval = finding_range(finding, durations.get(finding.get("block"), 0))
+                if interval is not None:
+                    start, end = interval
+                    totals[category] += end - start
+        return totals
 
     def save_metadata(self, **changes):
         metadata = {"version": 1, "title": self.title, **self.metadata, **changes}

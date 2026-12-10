@@ -26,7 +26,10 @@ import qa_dialogs
 import report
 import shortcuts
 from glossary import parse_glossary
-from session import CONFIG, DATA, Session, atomic_write, displayport_monitor, monitors, read_json, write_json
+from session import (
+    CONFIG, DATA, FINDING_CATEGORIES, Session, atomic_write, displayport_monitor, monitors,
+    read_json, write_json,
+)
 
 APP_ID = "io.github.howtofastqa.HowToFastQA"
 ICON_PATH = Path(__file__).with_name("howtofastqa.svg").resolve()
@@ -114,36 +117,57 @@ class App(Gtk.Application):
             APP_ID, str(ICON_PATH), Indicator.IndicatorCategory.APPLICATION_STATUS
         )
         self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        self.indicator.set_menu(self.build_indicator_menu())
+        self.set_status(self.status)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.request_exit)
+
+    def build_indicator_menu(self):
         menu = Gtk.Menu()
         self.status_item = Gtk.MenuItem()
         self.status_item.set_sensitive(False)
         menu.append(self.status_item)
-        for label, callback in self.menu_actions():
-            item = Gtk.MenuItem(label=label)
-            item.connect("activate", lambda _, action=callback: self.perform(action))
-            menu.append(item)
-            if callback == self.mark_finding:
-                self.finding_item = item
-        menu.show_all()
-        self.indicator.set_menu(menu)
-        self.set_status(self.status)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.request_exit)
+        self.total_item = Gtk.MenuItem()
+        self.total_item.set_sensitive(False)
+        menu.append(self.total_item)
+        self.record_item = self.add_menu_action(menu, "Gravar", self.toggle)
 
-    def menu_actions(self):
-        return (
-            ("Configurar", self.show_window),
-            ("Iniciar ou parar áudio", self.toggle),
-            ("Salvar print", self.capture),
+        menu.append(Gtk.SeparatorMenuItem())
+        self.finding_items = {}
+        for category, label in FINDING_CATEGORIES.items():
+            item = Gtk.CheckMenuItem(label=label)
+            handler = item.connect("activate", lambda widget, key=category: self.activate_finding_item(key))
+            self.finding_items[category] = (item, handler)
+            menu.append(item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        self.capture_items = [self.add_menu_action(menu, label, action) for label, action in (
+            ("Tirar print", self.capture),
             ("Selecionar região", self.capture_region),
             ("Capturar janela ativa", self.capture_window),
-            ("Marcar achado", self.mark_finding),
+        )]
+        menu.append(Gtk.SeparatorMenuItem())
+        for label, action in (
+            ("Configurar", self.show_window),
             ("Tentar transcrição pendente", self.transcribe),
             ("Retranscrever bloco", self.retranscribe),
             ("Abrir Markdown", self.open_report),
             ("Copiar Markdown", self.copy_report),
             ("Abrir pasta da sessão", self.open_session),
             ("Sair", self.request_exit),
-        )
+        ):
+            self.add_menu_action(menu, label, action)
+        menu.show_all()
+        return menu
+
+    def add_menu_action(self, menu, label, action):
+        item = Gtk.MenuItem(label=label)
+        item.connect("activate", lambda _: self.perform(action))
+        menu.append(item)
+        return item
+
+    def activate_finding_item(self, category):
+        if not self.perform(lambda: self.mark_finding(category)):
+            self.update_recording_controls()
 
     def perform(self, action):
         try:
@@ -161,6 +185,8 @@ class App(Gtk.Application):
             "window": self.capture_window, "finding": self.mark_finding,
             "transcribe": self.transcribe, "quit": self.request_exit,
         }
+        for category in FINDING_CATEGORIES:
+            actions[category] = lambda key=category: self.mark_finding(key)
         for name in ("background", *actions):
             group.add_argument(f"--{name}", action="store_true")
         try:
@@ -176,26 +202,45 @@ class App(Gtk.Application):
         self.status = message
         self.status_item.set_label(message)
         self.indicator.set_title(f"HowToFastQA · {message}")
-        finding = self.active_finding
-        self.indicator.set_icon_full(str(FINDING_ICON if finding else ICON_PATH), "HowToFastQA")
-        label = f"● Achado {finding:03d}" if finding else "● REC" if self.started is not None else ""
-        self.indicator.set_label(label, "")
-        self.finding_item.set_label("Encerrar achado" if finding else "Marcar achado")
-        self.finding_item.set_sensitive(self.started is not None and not self.stopping)
+        icon = FINDING_ICON if self.active_finding is not None else ICON_PATH
+        self.indicator.set_icon_full(str(icon), "HowToFastQA")
         if self.window:
             self.status_label.set_text(message)
-            self.update_recording_controls()
-            self.update_recording_clock()
+        self.update_recording_controls()
+        self.update_recording_clock()
+
+    def current_finding(self):
+        return self.session.findings[self.active_finding] if self.active_finding is not None else {}
 
     def update_recording_controls(self):
+        recording = self.started is not None and not self.stopping
+        can_start = not (self.recorder or self.capture_pending or self.resume_after_transcription)
+        can_pause = bool(self.recorder and not self.stopping)
+        can_capture = recording and not self.capture_pending
+        active_category = self.current_finding().get("category")
+        self.record_item.set_label("Pausar" if self.recorder else "Gravar")
+        self.record_item.set_sensitive(can_start or can_pause)
+        for item in self.capture_items:
+            item.set_sensitive(can_capture)
+        for category, (item, handler) in self.finding_items.items():
+            active = category == active_category
+            # Gtk.CheckMenuItem.set_active() also emits activate.
+            with item.handler_block(handler):
+                item.set_active(active)
+            item.set_sensitive(recording)
+            if self.window:
+                button = self.finding_buttons[category]
+                button.set_sensitive(recording)
+                style = button.get_style_context()
+                if active:
+                    style.add_class("suggested-action")
+                else:
+                    style.remove_class("suggested-action")
         if self.window:
-            self.play_button.set_sensitive(not (self.recorder or self.capture_pending or self.resume_after_transcription))
-            self.pause_button.set_sensitive(bool(self.recorder and not self.stopping))
-            self.capture_button.set_sensitive(
-                self.started is not None and not self.stopping and not self.capture_pending
-            )
-            self.finding_button.set_label("Encerrar achado" if self.active_finding else "Marcar achado")
-            self.finding_button.set_sensitive(self.started is not None and not self.stopping)
+            self.play_button.set_sensitive(can_start)
+            self.pause_button.set_sensitive(can_pause)
+            for button in self.capture_buttons:
+                button.set_sensitive(can_capture)
 
     def recording_elapsed(self):
         if self.started is not None and not self.stopping:
@@ -207,11 +252,39 @@ class App(Gtk.Application):
         return 0
 
     def update_recording_clock(self):
+        elapsed = self.recording_elapsed()
+        live_block = self.block if self.started is not None else None
+        totals = {}
+        total = 0
+        if self.session:
+            total = self.session.recording_duration(live_block=live_block, live_duration=elapsed)
+            totals = self.session.finding_durations(live_block=live_block, live_duration=elapsed)
+        total_clock = report.duration_clock(total)
+        total_label = f"Gravação total · {total_clock}"
+        if self.total_item.get_label() != total_label:
+            self.total_item.set_label(total_label)
+
+        finding = self.current_finding()
+        active_category = finding.get("category")
+        indicator_label = f"● REC {total_clock}" if self.started is not None and not self.stopping else ""
+        if active_category:
+            active_clock = report.duration_clock(max(0, elapsed - finding["offset"]))
+            indicator_label += f" · {FINDING_CATEGORIES[active_category]} {active_clock}"
+        if self.indicator.get_label() != indicator_label:
+            self.indicator.set_label(indicator_label, "")
+
+        for category, name in FINDING_CATEGORIES.items():
+            label = f"{name} · {report.duration_clock(totals.get(category, 0))}"
+            item, _ = self.finding_items[category]
+            if item.get_label() != label:
+                item.set_label(label)
+            if self.window:
+                button = self.finding_buttons[category]
+                button_label = f"● {label}" if category == active_category else label
+                if button.get_label() != button_label:
+                    button.set_label(button_label)
         if self.window:
-            minutes, seconds = divmod(int(self.recording_elapsed()), 60)
-            hours, minutes = divmod(minutes, 60)
-            clock = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-            self.clock_label.set_text(f"Tempo de gravação · {clock}")
+            self.clock_label.set_text(f"{total_label}\nBloco · {report.duration_clock(elapsed)}")
         return GLib.SOURCE_CONTINUE
 
     def stop_recording_clock(self):
@@ -384,20 +457,26 @@ class App(Gtk.Application):
             self.update_report_if_idle()
             self.feedback("Print vinculado ao passo.")
 
-    def mark_finding(self):
+    def close_active_finding(self, offset):
+        self.session.note("finding_ended", id=self.active_finding, offset=offset)
+        self.active_finding = None
+
+    def mark_finding(self, category=None):
         if self.started is None or self.stopping:
             raise ValueError("Inicie a gravação antes de marcar um achado.")
         offset = round(self.recording_elapsed(), 3)
-        if self.active_finding is not None:
-            self.session.note("finding_ended", id=self.active_finding, offset=offset)
-            self.active_finding = None
+        active = self.current_finding()
+        if active:
+            self.close_active_finding(offset)
             self.set_status("Gravando")
-            return
+            if category is None or category == active.get("category"):
+                return
+        category = category or "bug"
         number = max(self.session.findings, default=0) + 1
-        self.session.note("finding_marked", id=number, block=self.block,
+        self.session.note("finding_marked", id=number, category=category, block=self.block,
                           offset=offset, step=self.session.active_step, describing=True)
         self.active_finding = number
-        self.set_status(f"Descrevendo achado {number:03d}")
+        self.set_status(f"{FINDING_CATEGORIES[category]} {number:03d} · gravando")
 
     def review_findings(self):
         session = self.require_session()
@@ -580,7 +659,7 @@ class App(Gtk.Application):
         self.status_label = Gtk.Label(label=self.status, xalign=0, wrap=True, max_width_chars=31)
         header = Gtk.Box(spacing=12)
         header.pack_start(self.status_label, True, True, 0)
-        self.clock_label = Gtk.Label(xalign=1)
+        self.clock_label = Gtk.Label(xalign=1, justify=Gtk.Justification.RIGHT)
         header.pack_start(self.clock_label, False, False, 0)
         box.pack_start(header, False, False, 0)
         self.progress_bar = Gtk.ProgressBar(show_text=True, no_show_all=True)
@@ -593,9 +672,10 @@ class App(Gtk.Application):
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True, spacing=8)
         self.play_button = self.add_button(controls, "Gravar", self.start_recording, icon="media-playback-start-symbolic")
         self.pause_button = self.add_button(controls, "Pausar", self.pause_recording, icon="media-playback-pause-symbolic")
-        self.capture_button = self.add_button(
+        capture_button = self.add_button(
             controls, "Tirar print", self.capture, icon="camera-photo-symbolic"
         )
+        self.capture_buttons = [capture_button]
         box.pack_start(controls, False, False, 0)
         self.add_button(box, "Tentar transcrição pendente", self.transcribe)
         self.add_button(box, "Retranscrever bloco", self.retranscribe)
@@ -620,9 +700,14 @@ class App(Gtk.Application):
 
     def build_qa_controls(self, box):
         evidence = Gtk.Box(homogeneous=True, spacing=8)
-        self.add_button(evidence, "Selecionar região", self.capture_region)
-        self.finding_button = self.add_button(evidence, "Marcar achado", self.mark_finding)
+        self.capture_buttons.append(self.add_button(evidence, "Selecionar região", self.capture_region))
         box.pack_start(evidence, False, False, 0)
+        categories = Gtk.Box(homogeneous=True, spacing=8)
+        self.finding_buttons = {
+            category: self.add_button(categories, label, lambda key=category: self.mark_finding(key))
+            for category, label in FINDING_CATEGORIES.items()
+        }
+        box.pack_start(categories, False, False, 0)
         tools = Gtk.Expander(label="Roteiro, ambiente e achados")
         panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=6)
         tools.add(panel)
@@ -790,8 +875,9 @@ class App(Gtk.Application):
     def pause_recording(self):
         if self.recorder and not self.stopping:
             self.stopped_elapsed = self.recording_elapsed()
+            if self.active_finding is not None:
+                self.close_active_finding(round(self.stopped_elapsed, 3))
             self.stopping = True
-            self.active_finding = None
             self.stop_recording_clock()
             self.recorder.send_signal(signal.SIGINT)
             self.set_status("Fechando áudio…")
@@ -901,24 +987,25 @@ class App(Gtk.Application):
             raise ValueError("A captura desta versão requer GNOME em X11.")
         elapsed = round(self.recording_elapsed(), 3)
         index = len(self.session.prints) + 1
-        options = monitor_options()
-        selected = displayport_monitor(options)
-        geometry = options[selected][0]
-        if mode == "window":
-            geometry = capture_ui.intersect_geometry(geometry, self.active_window_geometry())
-        command = ("full", "--region", geometry, "--raw")
+        metadata = dict(file=f"evidencias/{index:03d}.png", id=self.block, offset=elapsed,
+                        mode=mode, step=self.session.active_step)
+        geometry = None
+        if mode != "region":
+            options = monitor_options()
+            selected = displayport_monitor(options)
+            metadata["monitor"] = selected
+            geometry = options[selected][0]
+            if mode == "window":
+                geometry = capture_ui.intersect_geometry(geometry, self.active_window_geometry())
         self.capture_pending = True
         self.update_recording_controls()
-        restore = None
-        if window_overlaps_capture(self.window, geometry):
-            restore = (self.window, self.window.props.opacity)
-            self.window.props.opacity = 0
-        metadata = dict(file=f"evidencias/{index:03d}.png", id=self.block, offset=elapsed,
-                        monitor=selected, mode=mode, step=self.session.active_step)
-        if restore:
-            GLib.timeout_add(75, self.start_capture, command, metadata, restore, geometry)
+        window = self.window
+        if window and window.get_mapped() and (geometry is None or window_overlaps_capture(window, geometry)):
+            restore = (window, window.props.opacity)
+            window.props.opacity = 0
+            GLib.timeout_add(75, self.start_capture, metadata, restore, geometry)
         else:
-            self.start_capture(command, metadata, None, geometry)
+            self.start_capture(metadata, None, geometry)
 
     def active_window_geometry(self):
         def query(*args):
@@ -933,14 +1020,16 @@ class App(Gtk.Application):
             raise ValueError("Coloque a janela de QA em foco ou use Selecionar região.")
         return capture_ui.window_geometry(query("xwininfo", "-id", hex(xid)), query("xwininfo", "-root"))
 
-    def start_capture(self, command, metadata, restore, geometry):
+    def start_capture(self, metadata, restore, geometry):
         try:
-            process = spawn("flameshot", *command)
-        except (OSError, GLib.Error) as error:
+            if geometry is None:
+                capture_ui.capture_region(lambda png, error: self.finish_capture(png, error, metadata, restore))
+            else:
+                process = spawn("flameshot", "full", "--region", geometry, "--raw")
+                process.communicate_async(None, None, self.flameshot_finished, (metadata, restore, geometry))
+        except (OSError, ValueError, GLib.Error) as error:
             self.end_capture(restore)
             self.feedback(str(error), error=True)
-        else:
-            process.communicate_async(None, None, self.capture_finished, (metadata, restore, geometry))
         return GLib.SOURCE_REMOVE
 
     def end_capture(self, restore):
@@ -951,11 +1040,9 @@ class App(Gtk.Application):
         self.update_recording_controls()
         self.process_paused_blocks()
 
-    def capture_finished(self, process, result, details):
+    def flameshot_finished(self, process, result, details):
         metadata, restore, geometry = details
-        mode = metadata["mode"]
-
-        def save():
+        try:
             _, output, errors = process.communicate_finish(result)
             png = output.get_data()
             error = errors.get_data().decode(errors="replace").strip()
@@ -963,34 +1050,41 @@ class App(Gtk.Application):
                 raise ValueError(error or "O Flameshot não retornou um PNG.")
             if struct.unpack(">II", png[16:24]) != capture_ui.geometry_values(geometry)[:2]:
                 raise ValueError("O tamanho do print diverge da área DisplayPort solicitada.")
-            if mode in ("region", "window"):
-                parent = self.window if self.window and self.window.get_mapped() else None
-                if mode == "region":
-                    png = capture_ui.review_png(parent, png, crop=True)
-                if png is not None:
-                    png = capture_ui.review_png(parent, png)
-                if png is None:
-                    self.feedback("Captura cancelada.")
-                    return
-            relative = metadata["file"]
-            atomic_write(self.session.root / relative, png)
-            self.session.note("print_saved", **metadata)
-            self.feedback(f"Print salvo · {Path(relative).name}")
-            if self.started is not None and not self.stopping:
-                if self.active_finding is None:
-                    self.set_status(f"Gravando · print {Path(relative).stem} salvo")
+        except (OSError, ValueError, GLib.Error) as error:
+            self.finish_capture(None, error, metadata, restore)
+        else:
+            self.finish_capture(png, None, metadata, restore)
 
+    def finish_capture(self, png, error, metadata, restore):
         if restore:
             restore[0].props.opacity = restore[1]
         try:
-            self.perform(save)
+            if error is not None:
+                self.feedback(str(error), error=True)
+            else:
+                self.perform(lambda: self.save_capture(png, metadata))
         finally:
             self.end_capture(None)
+
+    def save_capture(self, png, metadata):
+        if png is not None and metadata["mode"] in ("region", "window"):
+            parent = self.window if self.window and self.window.get_mapped() else None
+            png = capture_ui.review_png(parent, png)
+        if png is None:
+            self.feedback("Captura cancelada.")
+            return
+        relative = metadata["file"]
+        atomic_write(self.session.root / relative, png)
+        self.session.note("print_saved", **metadata)
+        self.feedback(f"Print salvo · {Path(relative).name}")
+        if self.started is not None and not self.stopping and self.active_finding is None:
+            self.set_status(f"Gravando · print {Path(relative).stem} salvo")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
-        print("howtofastqa [--background | --toggle | --capture | --region | --window | --finding | --transcribe | --quit]")
+        print("howtofastqa [--background | --toggle | --capture | --region | --window | "
+              "--finding | --bug | --adjustment | --feature | --transcribe | --quit]")
         raise SystemExit(0)
     os.umask(0o077)
     raise SystemExit(App().run(sys.argv))

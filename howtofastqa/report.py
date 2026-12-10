@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from qa import reviewed_text
-from session import ENVIRONMENT_FIELDS, atomic_write, read_json
+from session import ENVIRONMENT_FIELDS, FINDING_CATEGORIES, atomic_write, read_json
 
 
 def transcript_path(session, block):
@@ -15,6 +15,11 @@ def transcript_path(session, block):
 def timecode(offset):
     seconds = max(0, int(offset))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def duration_clock(seconds):
+    hours, remainder = divmod(max(0, int(seconds)), 3600)
+    return f"{hours:02d}:{timecode(remainder)}"
 
 
 def plain(value):
@@ -55,6 +60,38 @@ def event_time(session, event):
     return timestamp(event.get("at")) or ""
 
 
+def render_findings(session, finding_audio, finding_speech):
+    sections = {**FINDING_CATEGORIES, None: "Sem categoria"}
+    groups = {category: [] for category in sections}
+    for finding in session.findings.values():
+        category = finding.get("category")
+        groups[category if category in FINDING_CATEGORIES else None].append(finding)
+    durations = session.finding_durations()
+    lines = ["## Achados", ""]
+    for category, findings in groups.items():
+        if not findings:
+            continue
+        lines.extend((f"### {sections[category]}", ""))
+        if category is not None:
+            lines.extend((f"**Tempo acumulado** `{duration_clock(durations[category])}`", ""))
+        for finding in findings:
+            step = next((step for step in session.steps if step["id"] == finding.get("step")), None)
+            step_label = f" · passo {step['number']}" if step else ""
+            lines.append(f"- **Achado {finding['id']:03d}** {event_time(session, finding)}{step_label}")
+            audio = finding_audio.get(finding["id"])
+            if audio:
+                link, end = audio
+                lines.append(f"  - **Áudio** [`{timecode(finding['offset'])}` a `{timecode(end)}`]({link})")
+            for offset, text in finding_speech.get(finding["id"], ()):
+                lines.append(f"  - `{timecode(offset)}` **Fala** {text}")
+            for field, label in (("expected", "Esperado"), ("observed", "Observado")):
+                lines.append(f"  - **{label}** {plain(finding.get(field) or 'A completar')}")
+            if finding.get("print_file"):
+                lines.append(f"  - **Evidência** {evidence_link(finding['print_file'])}")
+        lines.append("")
+    return lines
+
+
 def render(session, *, include_path=False):
     lines = [f"# HowToFastQA • {plain(session.title)}", ""]
     if include_path:
@@ -63,6 +100,8 @@ def render(session, *, include_path=False):
     created = timestamp(session.metadata.get("created_at"))
     if created:
         lines.extend((f"**Sessão criada em** {created}", ""))
+    if session.blocks:
+        lines.extend((f"**Tempo total de gravação** `{duration_clock(session.recording_duration())}`", ""))
     environment = session.metadata.get("environment", {})
     fields = [
         f"- **{label}** {plain(environment[key])}"
@@ -134,22 +173,7 @@ def render(session, *, include_path=False):
             lines.append(f"- `{timecode(offset)}`{detail} {text}")
         lines.append("")
     if session.findings:
-        lines.extend(("## Achados", ""))
-        for finding in session.findings.values():
-            step = next((step for step in session.steps if step["id"] == finding.get("step")), None)
-            step_label = f" · passo {step['number']}" if step else ""
-            lines.append(f"- **Achado {finding['id']:03d}** {event_time(session, finding)}{step_label}")
-            audio = finding_audio.get(finding["id"])
-            if audio:
-                link, end = audio
-                lines.append(f"  - **Áudio** [`{timecode(finding['offset'])}` a `{timecode(end)}`]({link})")
-            for offset, text in finding_speech.get(finding["id"], ()):
-                lines.append(f"  - `{timecode(offset)}` **Fala** {text}")
-            for field, label in (("expected", "Esperado"), ("observed", "Observado")):
-                lines.append(f"  - **{label}** {plain(finding.get(field) or 'A completar')}")
-            if finding.get("print_file"):
-                lines.append(f"  - **Evidência** {evidence_link(finding['print_file'])}")
-        lines.append("")
+        lines.extend(render_findings(session, finding_audio, finding_speech))
     if session.errors:
         lines.extend(("## Ocorrências da coleta", "", *[f"- {plain(error)}" for error in session.errors], ""))
     return "\n".join(lines) + "\n"

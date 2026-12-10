@@ -1,6 +1,8 @@
-"""X11 geometry and an in-memory editor for private screenshots."""
+"""Native region capture, X11 geometry and private screenshot review."""
 
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import gi
 
@@ -9,6 +11,40 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk
+
+
+def capture_region(callback):
+    program = GLib.find_program_in_path("gnome-screenshot")
+    if program is None:
+        raise ValueError("Instale o pacote gnome-screenshot do Ubuntu para usar o seletor de região.")
+
+    scratch = TemporaryDirectory(prefix="howtofastqa-region-")
+    output = Path(scratch.name) / "regiao.png"
+    try:
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDERR_PIPE)
+        launcher.setenv("XDG_CACHE_HOME", scratch.name, True)
+        launcher.setenv("GSETTINGS_BACKEND", "memory", True)
+        process = launcher.spawnv([program, "--area", "--file", str(output)])
+    except (OSError, GLib.Error):
+        scratch.cleanup()
+        raise
+
+    def finished(process, result):
+        png = error = None
+        try:
+            _, _, stderr = process.communicate_utf8_finish(result)
+            if not process.get_successful():
+                raise ValueError((stderr or "").strip() or "O seletor de região do GNOME falhou.")
+            # GNOME Screenshot exits successfully without writing a file when dismissed.
+            if output.is_file():
+                png = output.read_bytes()
+        except (OSError, ValueError, GLib.Error) as failure:
+            error = failure
+        finally:
+            scratch.cleanup()
+        callback(png, error)
+
+    process.communicate_utf8_async(None, None, finished)
 
 
 def active_xid(window_property):
@@ -61,7 +97,7 @@ def mask_pixels(image, masks):
     return copy
 
 
-def review_png(parent, png, *, crop=False):
+def review_png(parent, png):
     stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(png))
     image = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
     width, height = image.get_width(), image.get_height()
@@ -71,16 +107,15 @@ def review_png(parent, png, *, crop=False):
     workarea = monitor.get_workarea()
     scale = min(1, max(1, workarea.width - 100) / width, max(1, workarea.height - 230) / height)
     preview_width, preview_height = max(1, int(width * scale)), max(1, int(height * scale))
-    dialog = Gtk.Dialog(title="Selecionar região" if crop else "Revisar print", transient_for=parent, modal=True)
+    dialog = Gtk.Dialog(title="Revisar print", transient_for=parent, modal=True)
     dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
-    undo = dialog.add_button("Desfazer máscara", Gtk.ResponseType.REJECT) if not crop else None
-    accept = dialog.add_button("Revisar recorte" if crop else "Salvar print", Gtk.ResponseType.ACCEPT)
+    undo = dialog.add_button("Desfazer máscara", Gtk.ResponseType.REJECT)
+    dialog.add_button("Salvar print", Gtk.ResponseType.ACCEPT)
     panel = dialog.get_content_area()
     panel.set_border_width(12)
     panel.set_spacing(8)
     panel.pack_start(Gtk.Label(
-        label="Arraste para selecionar a região do DisplayPort." if crop else
-              "Arraste sobre dados sensíveis para cobri-los antes de salvar.",
+        label="Arraste sobre dados sensíveis para cobri-los antes de salvar.",
         xalign=0, wrap=True,
     ), False, False, 0)
     preview = Gtk.Image()
@@ -93,21 +128,9 @@ def review_png(parent, png, *, crop=False):
     anchor = None
 
     def paint():
-        masked = image
-        if crop and masks:
-            x, y, w, h = masks[0]
-            masked = mask_pixels(image, [
-                rect for rect in ((0, 0, width, y), (0, y + h, width, height - y - h),
-                                  (0, y, x, h), (x + w, y, width - x - w, h))
-                if rect[2] and rect[3]
-            ])
-        elif masks:
-            masked = mask_pixels(image, masks)
+        masked = mask_pixels(image, masks) if masks else image
         preview.set_from_pixbuf(masked.scale_simple(preview_width, preview_height, GdkPixbuf.InterpType.BILINEAR))
-        if crop:
-            accept.set_sensitive(bool(masks))
-        else:
-            undo.set_sensitive(bool(masks))
+        undo.set_sensitive(bool(masks))
 
     def press(_, event):
         nonlocal anchor
@@ -126,8 +149,6 @@ def review_png(parent, png, *, crop=False):
                 far_x = min(width, int(right * width / preview_width) + 1)
                 far_y = min(height, int(bottom * height / preview_height) + 1)
                 if far_x > x and far_y > y:
-                    if crop:
-                        masks.clear()
                     masks.append((x, y, far_x - x, far_y - y))
                     paint()
             anchor = None
@@ -148,7 +169,7 @@ def review_png(parent, png, *, crop=False):
             return None
         if not masks:
             return png
-        result = image.new_subpixbuf(*masks[0]) if crop else mask_pixels(image, masks)
+        result = mask_pixels(image, masks)
         success, masked_png = result.save_to_bufferv("png", [], [])
         if not success:
             raise ValueError("Não foi possível gerar o PNG editado.")

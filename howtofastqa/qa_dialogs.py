@@ -9,7 +9,7 @@ from gi.repository import Gtk
 
 import qa
 import report
-from session import ENVIRONMENT_FIELDS, read_json
+from session import ENVIRONMENT_FIELDS, FINDING_CATEGORIES, read_json
 
 
 def form(parent, title, accept="Salvar"):
@@ -109,7 +109,8 @@ def review_finding(parent, session):
     dialog, panel = form(parent, "Revisar achados")
     choices = Gtk.ComboBoxText()
     for finding in session.findings.values():
-        choices.append(str(finding["id"]), f"Achado {finding['id']:03d} · {report.event_time(session, finding)}")
+        category = FINDING_CATEGORIES.get(finding.get("category"), "Achado")
+        choices.append(str(finding["id"]), f"{category} {finding['id']:03d} · {report.event_time(session, finding)}")
     panel.pack_start(choices, False, False, 0)
     expected = field(panel, "Esperado")
     observed = field(panel, "Observado")

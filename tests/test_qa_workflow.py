@@ -76,6 +76,49 @@ class QAWorkflowTest(unittest.TestCase):
             self.assertIn("Segunda descrição", findings)
             self.assertIn("audio/001.wav#t=4,7.5", findings)
 
+    def test_category_timers_and_markdown_span_recording_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = Session(root, "QA")
+            session.save_metadata()
+            session.note("block_started", id=1, file="audio/001.wav")
+            for number, category, start, end in (
+                (1, "bug", 1, 3), (2, "adjustment", 3, 6), (3, "bug", 6, 9),
+            ):
+                session.note("finding_marked", id=number, block=1, offset=start, describing=True, category=category)
+                session.note("finding_ended", id=number, offset=end)
+            session.note("finding_marked", id=4, block=1, offset=9, describing=True)
+            session.note("block_stopped", id=1, status="ready", duration=10)
+            session.note("block_started", id=2, file="audio/002.wav")
+            session.note("finding_marked", id=5, block=2, offset=2, describing=True, category="feature")
+
+            self.assertEqual(session.recording_duration(live_block=2, live_duration=6), 16)
+            self.assertEqual(session.finding_durations(live_block=2, live_duration=6),
+                             {"bug": 5, "adjustment": 3, "feature": 4})
+
+            session.note("finding_ended", id=5, offset=6)
+            session.note("block_stopped", id=2, status="ready", duration=5)
+            write_json(report.transcript_path(session, session.blocks[1]), [
+                {"start": 2, "end": 5, "text": "Minha sugestão", "finding": 5},
+            ])
+            reopened = Session.load(root)
+            self.assertEqual(reopened.recording_duration(), 15)
+            self.assertEqual(reopened.finding_durations(), {"bug": 5, "adjustment": 3, "feature": 3})
+
+            overview, bugs, adjustments, features, legacy = report.render(reopened).split("\n### ")
+            self.assertIn("**Tempo total de gravação** `00:00:15`", overview)
+            self.assertTrue(bugs.startswith("Bug\n"))
+            self.assertIn("**Tempo acumulado** `00:00:05`", bugs)
+            self.assertIn("Achado 001", bugs)
+            self.assertIn("Achado 003", bugs)
+            self.assertTrue(adjustments.startswith("Ajuste\n"))
+            self.assertIn("Achado 002", adjustments)
+            self.assertTrue(features.startswith("Feature\n"))
+            self.assertIn("audio/002.wav#t=2,5", features)
+            self.assertIn("Minha sugestão", features)
+            self.assertTrue(legacy.startswith("Sem categoria\n"))
+            self.assertIn("Achado 004", legacy)
+
     def test_import_ignores_other_sections_and_keeps_nested_text(self):
         markdown = (
             "# Produto\n1. Fora\n## Homologação do usuário\n"

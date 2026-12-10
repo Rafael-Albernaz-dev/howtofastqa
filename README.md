@@ -1,14 +1,21 @@
 # HowToFastQA
 
-Record a QA walkthrough on GNOME, capture evidence from DisplayPort, and generate a Markdown report with audio, screenshots, and findings. The panel indicator shows when recording is active and which finding you are describing.
+Record a QA walkthrough on GNOME, capture screenshots, and generate a Markdown report with audio and categorized findings. The panel indicator shows when recording is active, its total duration, and the current finding category.
 
 ## Requirements
 
 - Ubuntu on x86-64 with GNOME running on X11 and the Ubuntu AppIndicators extension enabled.
 - Python 3, GTK 3, and Ayatana AppIndicator. The Ubuntu packages are `python3-gi`, `gir1.2-gtk-3.0`, and `gir1.2-ayatanaappindicator3-0.1`.
-- PipeWire, Flameshot, and XRandR for audio capture and screenshots. Active-window capture also uses `xprop` and `xwininfo` from `x11-utils`. The initial model download uses `curl`.
+- PipeWire for audio recording. Monitor and window captures use Flameshot and XRandR. Active-window capture also uses `xprop` and `xwininfo` from `x11-utils`.
+- The `gnome-screenshot` package provides the GNOME area selector. The initial model download uses `curl`.
 
 ## Install and configure
+
+Install the GNOME area selector on Ubuntu if you use **Selecionar região**, including when upgrading an existing installation.
+
+```bash
+sudo apt install gnome-screenshot
+```
 
 ```bash
 /usr/bin/python3 install.py
@@ -26,22 +33,24 @@ To set the suggested shortcuts during installation, run `/usr/bin/python3 instal
 
 ## Record a QA session
 
+Click the HowToFastQA icon in the GNOME top bar to open the recording, finding, and screenshot controls. Use **Configurar** to open the main window and create or reopen a named session.
+
 1. Enter a session name and click **Nova sessão** (New session).
-2. Click **Gravar** (Record) and wait for **Gravando** (Recording). The **Tempo de gravação** (Recording time) display shows the current block's elapsed time in `HH:MM:SS`.
+2. Click **Gravar** (Record) and wait for **Gravando** (Recording). **Gravação total** (Total recording time) includes all audio blocks in the session and appears in the indicator while recording. The main window also shows the current block's time.
 3. While recording, click **Tirar print** (Take screenshot) beside the recording controls or use the shortcut to capture a PNG from the DisplayPort monitor. If the app window overlaps that monitor, it briefly becomes transparent. The report records the screenshot's time within the audio block.
-4. Click **Pausar** (Pause) to close the WAV file and start transcription. The timer shows the duration of the saved block. Click **Gravar** again to start a new block and reset the timer.
+4. Click **Pausar** (Pause) to close the WAV file and start transcription. Click **Gravar** again to start a new block and keep accumulating time in the same session.
 
 Each session has its own folder under `${XDG_DATA_HOME:-~/.local/share}/howtofastqa/sessions`. Use **Abrir pasta da sessão** (Open session folder) to find its WAV files, screenshots, and report.
 
 ## Capture screenshots
 
-HowToFastQA uses the active DisplayPort monitor for all screenshots. With multiple active DisplayPort monitors, set the QA monitor as primary in GNOME. If no DisplayPort monitor is active, the app shows an error and cancels the capture.
-
-- **Tirar print** (Take screenshot) captures the whole monitor.
-- **Selecionar região** (Select region) lets you crop a screenshot of the monitor.
+- **Tirar print** (Take screenshot) captures the whole DisplayPort monitor.
+- **Selecionar região** (Select region) opens the GNOME area selector. Drag across the area you want to capture on the desired monitor.
 - **Capturar janela ativa** (Capture active window) captures the part of the focused window visible on DisplayPort. Move the target window onto DisplayPort before using the shortcut.
 
-Region and window captures open a preview where you can drag opaque masks over sensitive areas before saving.
+For monitor and window captures, set the QA monitor as primary in GNOME if several DisplayPort monitors are active. The app shows an error for these captures when no DisplayPort monitor is active.
+
+Region and window captures open a preview where you can drag opaque masks over sensitive areas before saving. Cancel the selection or the preview to discard the screenshot.
 
 ## Record QA results
 
@@ -49,11 +58,11 @@ Open **Roteiro, ambiente e achados** (Checklist, environment, and findings) to e
 
 ### Describe a finding
 
-1. While recording, click **Marcar achado** (Mark finding) or use its configured shortcut. The GNOME indicator turns amber and shows the finding number.
+1. While recording, click **Bug**, **Ajuste** (Adjustment), or **Feature** in the GNOME indicator menu or the main window. The active category is highlighted and the panel shows how long the current finding has been active. The menu shows the accumulated time for each category.
 2. Describe the finding aloud. The recorder keeps writing to the same WAV.
-3. Click **Encerrar achado** (End finding) or press the same shortcut again to return to normal narration. Pausing the recording also closes any active finding.
+3. Click the active category again to return to normal narration, or click another category to start a new finding. Pausing closes the active finding.
 
-The Markdown lists the audio interval and the transcribed description under the finding. Use **Revisar achados** (Review findings) to record the expected behavior, the observed result, and the screenshot that supports it.
+The **Marcar achado** (Mark finding) shortcut starts a Bug or closes the active finding. The Markdown groups findings by category and lists each audio interval and transcribed description. Older findings appear under **Sem categoria** (Uncategorized). Use **Revisar achados** (Review findings) to record what you expected, what you observed, and the supporting screenshot.
 
 ## Transcription and glossary
 
